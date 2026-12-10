@@ -762,6 +762,7 @@ static std::shared_ptr<Widget> buildAddAccountForm(
     auto form = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
     form->setPadding(28.0f);
     form->setGap(10.0f);
+    form->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     form->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
     form->setFlexGrow(1.0f);
 
@@ -873,8 +874,9 @@ int main(int argc, char** argv) {
 
     // ── Left pane ─────────────────────────────────────────────────────────────
     auto left = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    left->setFixedSize(200.0f, 720.0f);
+    left->setFixedSize(200.0f, 0.0f);
     left->setGap(0.0f);
+    left->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     left->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 1.0f});
 
     // Account header
@@ -900,6 +902,7 @@ int main(int argc, char** argv) {
         std::vector<std::shared_ptr<Widget>>{});
     folder_col->setFlexGrow(1.0f);
     folder_col->setGap(2.0f);
+    folder_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     folder_col->setPadding(8.0f);
 
     // Bottom buttons: Sync + Add Account
@@ -949,8 +952,9 @@ int main(int argc, char** argv) {
 
     // ── Middle pane ───────────────────────────────────────────────────────────
     auto mid = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    mid->setFixedSize(310.0f, 720.0f);
+    mid->setFixedSize(310.0f, 0.0f);
     mid->setGap(0.0f);
+    mid->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     mid->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
 
     // Folder name header
@@ -965,6 +969,7 @@ int main(int argc, char** argv) {
     auto msg_list_col = std::make_shared<FlexColumn>(
         std::vector<std::shared_ptr<Widget>>{});
     msg_list_col->setGap(1.0f);
+    msg_list_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     auto msg_scroll = std::make_shared<ScrollViewWidget>(msg_list_col);
     msg_scroll->setFlexGrow(1.0f);
     mid->addChild(msg_scroll);
@@ -978,6 +983,7 @@ int main(int argc, char** argv) {
     // ── Right pane ────────────────────────────────────────────────────────────
     auto right = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
     right->setFlexGrow(1.0f);
+    right->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     right->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
 
     // ── Root ─────────────────────────────────────────────────────────────────
@@ -985,6 +991,7 @@ int main(int argc, char** argv) {
         left, mid, right,
     });
     root->setGap(0.0f);
+    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
     root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
 
     // ════════════════════════════════════════════════════════════════════════
@@ -1021,6 +1028,7 @@ int main(int argc, char** argv) {
                 std::vector<std::shared_ptr<Widget>>{});
             form->setPadding(20.0f);
             form->setGap(8.0f);
+            form->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
             form->setFlexGrow(1.0f);
 
             // Header bar
@@ -1164,6 +1172,7 @@ int main(int argc, char** argv) {
                 *compose_body = v;
             });
             auto body_scroll = std::make_shared<ScrollViewWidget>(body_inp);
+            body_scroll->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
             body_scroll->setFlexGrow(1.0f);
             form->addChild(body_scroll);
 
@@ -1280,9 +1289,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        auto body_w = std::make_shared<TextWidget>(body_text, 13.0f);
-        body_w->setColor(Color{0.88f, 0.88f, 0.88f, 1.0f});
-        body_w->setPadding(16.0f);
+        // Shown in a text area, which wraps it to the window and lets it be selected
+        // and copied. What's typed there is put back as it was.
+        std::erase(body_text, '\r');
+        auto body_w = std::make_shared<MultilineTextInputWidget>(body_text);
+        body_w->setFontSize(13.0f);
+        body_w->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
+        body_w->setOnChanged([body_text, shown = std::weak_ptr<MultilineTextInputWidget>(body_w)](const std::string&) {
+            if (auto w = shown.lock()) w->setText(body_text);
+        });
         auto body_scroll = std::make_shared<ScrollViewWidget>(body_w);
         body_scroll->setFlexGrow(1.0f);
 
@@ -1372,8 +1387,8 @@ int main(int argc, char** argv) {
             row->addChild(meta);
 
             int idx = i;
-            auto clickable = std::make_shared<GestureDetectorWidget>(row,
-                [=](float, float) {
+            auto clickable = std::make_shared<ButtonWidget>(row,
+                [=]() {
                     g_selected_msg = idx;
                     {
                         std::lock_guard<std::mutex> l2(g_msg_mutex);
@@ -1410,22 +1425,18 @@ int main(int argc, char** argv) {
             row->setFixedSize(0.0f, 32.0f);
             row->setPadding(6.0f);
             row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            row->setBorderRadius(6.0f);
-
-            if (active)
-                row->setBackgroundColor(Color{0.18f, 0.28f, 0.44f, 1.0f});
-            else
-                row->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.0f});
-
             auto icon_w = std::make_shared<TextWidget>(icon, 13.0f);
             auto name_w = std::make_shared<TextWidget>(fname, 13.0f);
             name_w->setColor(active ? Color{1.0f, 1.0f, 1.0f, 1.0f}
                                     : Color{0.75f, 0.75f, 0.75f, 1.0f});
             row->addChild(icon_w);
             row->addChild(name_w);
+            auto rest = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});
+            rest->setFlexGrow(1.0f);   // (its name at the left of the button)
+            row->addChild(rest);
 
-            auto clickable = std::make_shared<GestureDetectorWidget>(row,
-                [=](float, float) {
+            auto clickable = std::make_shared<ButtonWidget>(row,
+                [=]() {
                     g_active_folder = fname;
                     folder_header->setText(fname);
                     g_selected_msg = -1;
@@ -1442,6 +1453,9 @@ int main(int argc, char** argv) {
                     }
                     if (g_rebuild_folder_list) g_rebuild_folder_list();
                 });
+            clickable->setFixedSize(0.0f, 32.0f);
+            clickable->setBorderRadius(6.0f);
+            clickable->setBackgroundColor(active ? Color{0.18f, 0.28f, 0.44f, 1.0f} : Color{0.0f, 0.0f, 0.0f, 0.0f});
             folder_col->addChild(clickable);
         }
     };
