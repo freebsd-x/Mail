@@ -256,7 +256,9 @@ public:
             });
         });
         // From the command line (read before the sandbox began).
+        XApplication::setOnOpen([this](const std::string& what) { openMail(what); });
         if (open.starts_with("mailto:")) writeTo(open);
+        else if (open.starts_with("mail:")) openMail(open);
         else if (!open.empty()) showFile(open);
         look();
         sync();
@@ -268,6 +270,24 @@ private:
     [[nodiscard]] bool any() const { return account_ >= 0 && account_ < static_cast<int>(accounts_.size()); }
     [[nodiscard]] const Account& account() const { return accounts_[static_cast<size_t>(account_)]; }
     [[nodiscard]] Session& session() { return *sessions_[static_cast<size_t>(account_)]; }
+
+    // "mail:<account>|<number>": that message in its inbox (no number: just the inbox).
+    void openMail(const std::string& what) {
+        const size_t bar = what.find('|');
+        if (!what.starts_with("mail:") || bar == std::string::npos) return;
+        const std::string id = what.substr(5, bar - 5);
+        for (size_t i = 0; i < accounts_.size(); ++i) {
+            if (accounts_[i].id != id) continue;
+            keepDraft();
+            useAccount(static_cast<int>(i));
+            wanted_ = static_cast<uint32_t>(per::intOr(std::string_view(what).substr(bar + 1), 0, UINT32_MAX, 0));
+            openWanted();
+            sync();
+        }
+    }
+    void openWanted() {
+        if (wanted_ && find(wanted_)) open(std::exchange(wanted_, 0));
+    }
 
     void useAccount(int i) {
         account_ = i;
@@ -509,6 +529,8 @@ private:
                     kept_ = std::move(have);
                 }
                 showList();
+                openWanted();
+                wanted_ = 0;                       // (not there any more)
             });
         });
     }
@@ -608,7 +630,7 @@ private:
                 XApplication::post([this, id, top, first, shown, fresh] {
                     looked_[id] = top;
                     if (first || fresh.empty()) return;
-                    notify(fresh);
+                    notify(id, fresh);
                     if (shown && any() && account().id == id && query_.empty()) sync();
                     countUnseen();
                 });
@@ -616,7 +638,7 @@ private:
         }
     }
 
-    static void notify(const std::vector<Mail>& fresh) {
+    static void notify(const std::string& account, const std::vector<Mail>& fresh) {
         auto* bus = XApplication::getBus();
         if (!bus) return;
         for (size_t i = 0; i < (fresh.size() > 3 ? 1 : fresh.size()); ++i) {
@@ -624,7 +646,14 @@ private:
             per::put(p.app_name_, "Mail");
             per::put(p.title_, fresh.size() > 3 ? count(fresh.size(), "new message") : senderOf(fresh[i]));
             per::put(p.message_, fresh.size() > 3 ? "From " + senderOf(fresh[0]) + " and others" : subjectOf(fresh[i]));
-            bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)}, nullptr);
+            const std::string opens = "mail:" + account + "|" + (fresh.size() > 3 ? "" : std::to_string(fresh[i].uid));
+            bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)},
+                      [bus, opens](const XBusMessage& m) {
+                NotificationOpens o{};
+                std::memcpy(&o.id_, m.payload_, sizeof(o.id_));
+                per::put(o.what_, opens);
+                if (o.id_) bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::SetOpens), {reinterpret_cast<const uint8_t*>(&o), sizeof(o)}, nullptr);
+            });
         }
     }
 
@@ -1392,6 +1421,7 @@ private:
     bool draft_changed_ = false, files_changed_ = false, sending_ = false;
     uint64_t suggest_ = 0;
 
+    uint32_t wanted_ = 0;                  // a message to open once the list has it
     std::shared_ptr<FlexColumn> accounts_col_, folders_col_, list_col_, right_, files_col_;
     std::shared_ptr<FlexRow> title_row_, link_;
     std::shared_ptr<TextWidget> title_, status_, draft_said_;
@@ -1416,7 +1446,7 @@ int main(int argc, char** argv) {
         if (a == "--open") { if (i + 1 < argc) open = argv[i + 1]; break; }
         if (!a.empty() && a[0] != '-') { open = a; break; }
     }
-    if (!open.empty() && !open.starts_with("mailto:")) {
+    if (!open.empty() && !open.starts_with("mailto:") && !open.starts_with("mail:")) {
         std::ifstream f(open, std::ios::binary);
         open.assign(std::istreambuf_iterator<char>(f), {});
         if (open.starts_with("mailto:")) open.clear();
