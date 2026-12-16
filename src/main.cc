@@ -1,1630 +1,1426 @@
-// Mail.xapp — Native email client for FreeBSD-X
+// Mail.xapp — email.
 //
-// Layout:
-//   Left  (200px): Account selector + folder tree (Inbox/Sent/Drafts/Trash)
-//   Middle(310px): Message list with unread indicator + From/Subject/Date
-//   Right (flex):  Message viewer, or Compose form, or empty state
+// Left: the accounts and the server's folders. Middle: the messages, newest first, with a
+// search over the whole folder; more come as it's scrolled. Right: the message, or the one
+// being written.
 //
-// Features:
-//   • IMAP4 via libcurl (imaps:// or imap://) for header + body fetch
-//   • SMTP / SMTPS via libcurl for sending
-//   • Multi-account: persisted to ~/.freebsdx-mail/accounts (TSV)
-//   • Message cache: ~/.freebsdx-mail/<acct_id>/<folder>/<uid>.eml
-//   • Compose: To, CC, Subject, Body, file attachment via FileChooser portal
-//   • MIME handler: message/rfc822 and x-scheme-handler/mailto
-//   • LaunchWithFile opens .eml; mailto: URI pre-fills compose To + Subject
+// Messages are shown as text, whatever they were made of (mime.h): links work, after saying
+// where they really go, and nothing in a message is ever fetched, so its sender can't tell
+// that it was opened. Deleting moves to the Trash. What's being written is kept as a draft
+// on this computer while it's typed. New mail is looked for every few minutes while open.
+//
+// The app is sandboxed: the compositor connects it to the mail servers (session.cc) and its
+// own folder is the one it can reach (store.cc). Everything here is on the UI thread; the
+// servers are talked to on each account's own.
 
-#include "xkit/widget.h"
+#include "mime.h"
+#include "session.h"
+#include "store.h"
+
+#include "shared/personal_data.h"
+#include "shared/protocol.h"
 #include "xkit/application.h"
-#include "xkit/xbus_client.h"
-#include "xkit/fetch.h"
+#include "xkit/dialog.h"
 #include "xkit/file_dialog.h"
 #include "xkit/media_file.h"
-#include "shared/protocol.h"
-#include <curl/curl.h>
-#include <memory>
-#include <string>
-#include <vector>
-#include <cstring>
-#include <cstdlib>
-#include <iostream>
-#include <fstream>
-#include <sstream>
+#include "xkit/menu.h"
+#include "xkit/text_call.h"
+#include "xkit/toast.h"
+#include "xkit/widget.h"
+#include "xkit/xbus_client.h"
+
 #include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <curl/curl.h>
+#include <fstream>
 #include <functional>
-#include <atomic>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
 #include <thread>
-#include <mutex>
-#include <filesystem>
-#include <dirent.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/capsicum.h>
-#include <sys/stat.h>
-#include <ctime>
+#include <vector>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
-namespace fs = std::filesystem;
+using namespace mail;
+namespace per = fbx::shared::personal;
 
-// ── Data models ───────────────────────────────────────────────────────────────
+namespace {
 
-struct MailAccount {
-    std::string id;          // slug derived from email (dots/@ → _)
-    std::string display_name;
-    std::string email;
-    std::string imap_host;
-    uint16_t    imap_port{993};
-    bool        imap_ssl{true};
-    std::string smtp_host;
-    uint16_t    smtp_port{587};
-    bool        smtp_ssl{true};
-    std::string username;
-    std::string password;
-};
+using Widgets = std::vector<std::shared_ptr<Widget>>;
+using Clock = std::chrono::steady_clock;
 
-struct MailMessage {
-    uint32_t    uid{0};
-    std::string from;
-    std::string to;
-    std::string cc;
-    std::string subject;
-    std::string date_str;
-    std::string body;        // Plain-text body (decoded / stripped)
-    bool        read{false};
-    bool        has_attachment{false};
-};
+constexpr size_t kPage = 50;                              // messages at a time
+constexpr size_t kMostFiles = 25u << 20;                  // what mail servers commonly accept
+constexpr auto   kLook = std::chrono::minutes(5);
+constexpr Color kBlue{0.18f, 0.48f, 0.88f, 1.0f}, kGrey{0.20f, 0.22f, 0.26f, 1.0f}, kRed{0.45f, 0.15f, 0.15f, 1.0f}, kDim{0.58f, 0.58f, 0.60f, 1.0f},
+                kWrong{0.95f, 0.55f, 0.45f, 1.0f}, kClear{0.0f, 0.0f, 0.0f, 0.0f};
 
-// ── Globals ───────────────────────────────────────────────────────────────────
-
-static std::vector<MailAccount>     g_accounts;
-static int                          g_active_account = -1;
-static std::string                  g_active_folder  = "INBOX";
-static std::vector<MailMessage>     g_messages;
-static std::mutex                   g_msg_mutex;
-static int                          g_selected_msg   = -1;
-static std::atomic<bool>            g_syncing{false};
-static XBusClient*                  g_xbus = nullptr;
-
-// Forward declarations of UI rebuild hooks (set in main after widget creation)
-static std::function<void()>        g_rebuild_msg_list;
-static std::function<void()>        g_rebuild_right_pane;
-static std::function<void()>        g_rebuild_folder_list;
-static std::function<void(const std::string&)> g_open_compose;  // pre-fill mailto
-
-// ── Persistence ───────────────────────────────────────────────────────────────
-
-// The app is sandboxed: past start-up the one place it can reach on disk is its
-// own folder, opened (and limited to it) before the sandbox begins. Holds the
-// account passwords, so it's private to the user.
-static int g_store = -1;
-
-static void openStore() {
-    const char* home = std::getenv("HOME");
-    const std::string root = std::string(home ? home : "/tmp") + "/.freebsdx-mail";
-    (void)::mkdir(root.c_str(), 0700);
-    (void)::chmod(root.c_str(), 0700);
-    g_store = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (g_store < 0) {
-        std::cerr << "[Mail] can't open " << root << ": " << std::strerror(errno) << "\n";
-        return;
-    }
-    cap_rights_t rights;
-    cap_rights_init(&rights, CAP_LOOKUP, CAP_CREATE, CAP_READ, CAP_WRITE, CAP_SEEK, CAP_FTRUNCATE, CAP_FSTAT,
-                    CAP_FSTATAT, CAP_FCNTL, CAP_FSYNC, CAP_MKDIRAT, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET);
-    (void)cap_rights_limit(g_store, &rights);
+std::shared_ptr<TextWidget> label(const std::string& text, float size, Color color) {
+    auto t = std::make_shared<TextWidget>(text, size);
+    t->setColor(color);
+    return t;
+}
+std::shared_ptr<ButtonWidget> button(const std::string& text, Color color, std::function<void()> done) {
+    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(text, 12.0f), std::move(done));
+    b->setBackgroundColor(color);
+    b->setBorderRadius(6.0f);
+    b->setPadding(7.0f);
+    return b;
+}
+std::shared_ptr<FlexRow> row(Widgets w, float gap = 8.0f) {
+    auto r = std::make_shared<FlexRow>(std::move(w));
+    r->setGap(gap);
+    r->setCrossAxisAlignment(CrossAxisAlignment::Center);
+    return r;
+}
+std::shared_ptr<FlexColumn> column(Widgets w, float gap = 0.0f) {
+    auto c = std::make_shared<FlexColumn>(std::move(w));
+    c->setGap(gap);
+    c->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+    return c;
+}
+template <typename W>
+std::shared_ptr<W> wide(std::shared_ptr<W> w) {
+    w->setFlexGrow(1.0f);
+    return w;
 }
 
-static bool storeRead(const std::string& rel, std::string& out) {
-    fbx::xserver::UniqueFd fd(::openat(g_store, rel.c_str(), O_RDONLY | O_CLOEXEC));
-    return fd && readAllFd(fd.get(), out);
+std::tm local(std::time_t t) {
+    std::tm tm{};
+    ::localtime_r(&t, &tm);
+    return tm;
 }
-
-// All of it or none of it: written beside the file, then moved over it.
-static bool storeWrite(const std::string& rel, const std::string& data) {
-    const std::string tmp = rel + ".tmp";
-    fbx::xserver::UniqueFd fd(::openat(g_store, tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600));
-    if (!fd) return false;
-    for (size_t done = 0; done < data.size();) {
-        const ssize_t n = ::write(fd.get(), data.data() + done, data.size() - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        done += static_cast<size_t>(n);
-    }
-    if (::fsync(fd.get()) != 0) return false;
-    fd = {};
-    return ::renameat(g_store, tmp.c_str(), g_store, rel.c_str()) == 0;
+constexpr const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+std::string clockText(std::time_t t) {
+    const std::tm tm = local(t);
+    char b[8];
+    std::snprintf(b, sizeof(b), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    return b;
 }
-
-static std::vector<std::string> storeList(const std::string& rel) {
-    std::vector<std::string> names;
-    const int fd = ::openat(g_store, rel.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return names;
-    DIR* dir = ::fdopendir(fd);
-    if (!dir) { ::close(fd); return names; }
-    while (dirent* e = ::readdir(dir))
-        names.emplace_back(e->d_name);
-    ::closedir(dir);
-    return names;
+std::string longDate(std::time_t t) {
+    const std::tm tm = local(t);
+    return t ? std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday) + ", " + std::to_string(tm.tm_year + 1900) + "  " + clockText(t) : "";
 }
-
-static std::string folderDir(const MailAccount& a, const std::string& folder) {
-    return a.id + "/" + folder;
+// "14:05" today, "Nov 5" this year, "2024-11-05" before.
+std::string shortDate(std::time_t t) {
+    if (!t) return "";
+    const std::tm tm = local(t), now = local(std::time(nullptr));
+    if (tm.tm_year == now.tm_year && tm.tm_yday == now.tm_yday) return clockText(t);
+    if (tm.tm_year == now.tm_year) return std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday);
+    char b[32];
+    std::snprintf(b, sizeof(b), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
+    return b;
 }
-
-static void ensureDirs(const MailAccount& a) {
-    (void)::mkdirat(g_store, a.id.c_str(), 0700);
-    for (const char* f : {"INBOX", "Sent", "Drafts", "Trash"})
-        (void)::mkdirat(g_store, folderDir(a, f).c_str(), 0700);
+std::string sizeText(size_t n) {
+    char b[32];
+    if (n < 1024) return std::to_string(n) + " bytes";
+    std::snprintf(b, sizeof(b), n < 1024 * 1024 ? "%.0f KB" : "%.1f MB", static_cast<double>(n) / (n < 1024 * 1024 ? 1024.0 : 1048576.0));
+    return b;
 }
+std::string count(size_t n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
 
-static uint32_t toUint(const std::string& s, uint32_t fallback = 0) {
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(s.c_str(), &end, 10);
-    return end != s.c_str() ? static_cast<uint32_t>(v) : fallback;
-}
-
-// A message as this app stores it: headers, a blank line, the body.
-static MailMessage parseEml(const std::string& text) {
-    MailMessage msg;
-    std::istringstream f(text);
-    std::string line;
-    while (std::getline(f, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) break;
-        const auto colon = line.find(':');
-        if (colon == std::string::npos) continue;
-        const std::string key = line.substr(0, colon);
-        std::string val = line.substr(colon + 1);
-        if (!val.empty() && val[0] == ' ') val.erase(0, 1);
-        if (key == "From")         msg.from     = val;
-        else if (key == "To")      msg.to       = val;
-        else if (key == "CC")      msg.cc       = val;
-        else if (key == "Subject") msg.subject  = val;
-        else if (key == "Date")    msg.date_str = val;
-        else if (key == "X-UID")   msg.uid      = toUint(val);
-        else if (key == "X-Read")  msg.read     = (val == "1");
-    }
-    std::ostringstream body;
-    while (std::getline(f, line)) body << line << '\n';
-    msg.body = body.str();
-    return msg;
-}
-
-// TSV format: id\tdisplay_name\temail\timap_host\timap_port\timap_ssl
-//             \tsmtp_host\tsmtp_port\tsmtp_ssl\tusername\tpassword
-static void loadAccounts() {
-    g_accounts.clear();
-    std::string text;
-    if (!storeRead("accounts", text)) return;
-    std::istringstream f(text);
-    std::string line;
-    while (std::getline(f, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream ss(line);
-        std::vector<std::string> cols;
-        std::string tok;
-        while (std::getline(ss, tok, '\t')) cols.push_back(tok);
-        if (cols.size() < 11) continue;
-        MailAccount a;
-        a.id           = cols[0];
-        a.display_name = cols[1];
-        a.email        = cols[2];
-        a.imap_host    = cols[3];
-        a.imap_port    = static_cast<uint16_t>(toUint(cols[4], 993));
-        a.imap_ssl     = cols[5] == "1";
-        a.smtp_host    = cols[6];
-        a.smtp_port    = static_cast<uint16_t>(toUint(cols[7], 587));
-        a.smtp_ssl     = cols[8] == "1";
-        a.username     = cols[9];
-        a.password     = cols[10];
-        g_accounts.push_back(std::move(a));
-    }
-}
-
-static bool saveAccounts() {
-    std::ostringstream f;
-    for (const auto& a : g_accounts) {
-        f << a.id           << '\t'
-          << a.display_name << '\t'
-          << a.email        << '\t'
-          << a.imap_host    << '\t'
-          << a.imap_port    << '\t'
-          << (a.imap_ssl ? "1" : "0") << '\t'
-          << a.smtp_host    << '\t'
-          << a.smtp_port    << '\t'
-          << (a.smtp_ssl ? "1" : "0") << '\t'
-          << a.username     << '\t'
-          << a.password     << '\n';
-    }
-    return storeWrite("accounts", f.str());
-}
-
-// Save parsed message to local cache as .eml
-static void cacheMessage(const MailAccount& a, const std::string& folder,
-                          const MailMessage& msg) {
-    std::ostringstream f;
-    f << "From: "    << msg.from    << "\r\n"
-      << "To: "      << msg.to      << "\r\n"
-      << "CC: "      << msg.cc      << "\r\n"
-      << "Subject: " << msg.subject << "\r\n"
-      << "Date: "    << msg.date_str<< "\r\n"
-      << "X-UID: "   << msg.uid     << "\r\n"
-      << "X-Read: "  << (msg.read ? "1" : "0") << "\r\n"
-      << "\r\n"
-      << msg.body;
-    (void)storeWrite(folderDir(a, folder) + "/" + std::to_string(msg.uid) + ".eml", f.str());
-}
-
-// Load messages from local cache for a folder
-static std::vector<MailMessage> loadCachedMessages(const MailAccount& a,
-                                                    const std::string& folder) {
-    std::vector<MailMessage> msgs;
-    const std::string dir = folderDir(a, folder);
-    for (const std::string& name : storeList(dir)) {
-        if (!name.ends_with(".eml")) continue;
-        std::string text;
-        if (!storeRead(dir + "/" + name, text)) continue;
-        MailMessage msg = parseEml(text);
-        if (msg.uid > 0) msgs.push_back(std::move(msg));
-    }
-
-    // Sort by UID descending (newest first)
-    std::sort(msgs.begin(), msgs.end(),
-              [](const MailMessage& a, const MailMessage& b){
-                  return a.uid > b.uid; });
-    return msgs;
-}
-
-// ── libcurl helpers ───────────────────────────────────────────────────────────
-
-// The sandbox can't resolve names or open sockets, so the compositor connects
-// and curl is given the socket: it thinks it's connecting to the address below.
-// Nor can it read the trusted certificates, so they're loaded before it begins.
-static std::string g_ca_certs;
-
-static void loadCaCerts() {
-    std::vector<std::string> places;
-    for (const char* var : {"CURL_CA_BUNDLE", "SSL_CERT_FILE"})
-        if (const char* p = std::getenv(var)) places.emplace_back(p);
-    places.emplace_back("/etc/ssl/cert.pem");
-    places.emplace_back("/usr/local/share/certs/ca-root-nss.crt");
-    for (const auto& place : places) {
-        std::ifstream f(place, std::ios::binary);
-        if (!f) continue;
-        g_ca_certs.assign(std::istreambuf_iterator<char>(f), {});
-        if (!g_ca_certs.empty()) return;
-    }
-    std::cerr << "[Mail] no trusted certificates found: secure connections will fail\n";
-}
-
-struct Connection {
-    std::string host;
-    uint16_t    port = 0;
-    std::string error;     // from the compositor, which curl doesn't know about
-    curl_slist* resolve = nullptr;
-    ~Connection() { curl_slist_free_all(resolve); }
-};
-
-static curl_socket_t openBrokered(void* data, curlsocktype, curl_sockaddr*) {
-    auto* c = static_cast<Connection*>(data);
-    ConnectResult r = connectBlocking(c->host, c->port);
-    if (!r.ok()) {
-        c->error = r.error.empty() ? "couldn't connect" : r.error;
-        return CURL_SOCKET_BAD;
-    }
-    return r.socket.release();   // curl closes it
-}
-
-static int alreadyConnected(void*, curl_socket_t, curlsocktype) {
-    return CURL_SOCKOPT_ALREADY_CONNECTED;
-}
-
-static void useConnection(CURL* curl, Connection& c, const std::string& host, uint16_t port) {
-    c.host = host;
-    c.port = port;
-    const std::string entry = host + ":" + std::to_string(port) + ":127.0.0.1";
-    c.resolve = curl_slist_append(nullptr, entry.c_str());
-    curl_easy_setopt(curl, CURLOPT_RESOLVE, c.resolve);
-    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, openBrokered);
-    curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, &c);
-    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, alreadyConnected);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_blob certs{g_ca_certs.data(), g_ca_certs.size(), CURL_BLOB_NOCOPY};
-    curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &certs);
-    curl_easy_setopt(curl, CURLOPT_CAPATH, nullptr);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    // Without TLS from the first byte (imaps, smtps), a password still doesn't
-    // cross the network in the clear; a server on this machine may do without.
-    const bool local = host == "localhost" || host == "127.0.0.1" || host == "::1";
-    curl_easy_setopt(curl, CURLOPT_USE_SSL, local ? CURLUSESSL_TRY : CURLUSESSL_ALL);
-}
-
-static std::string curlError(CURLcode rc, const Connection& c) {
-    return c.error.empty() ? curl_easy_strerror(rc) : c.error;
-}
-
-
-static size_t curlWrite(char* ptr, size_t sz, size_t nmemb, std::string* s) {
-    s->append(ptr, sz * nmemb);
-    return sz * nmemb;
-}
-
-struct SmtpUpload { const std::string* data; size_t offset; };
-
-static size_t curlRead(char* ptr, size_t sz, size_t nmemb, SmtpUpload* up) {
-    size_t avail    = up->data->size() - up->offset;
-    size_t to_copy  = std::min(avail, sz * nmemb);
-    std::memcpy(ptr, up->data->data() + up->offset, to_copy);
-    up->offset += to_copy;
-    return to_copy;
-}
-
-// ── Header parsing ────────────────────────────────────────────────────────────
-
-// Extract a header value from a raw RFC-822 header block (case-insensitive)
-
-// ── IMAP fetch (runs in background thread) ────────────────────────────────────
-
-// Parse a FETCH response block into MailMessages.
-// libcurl delivers each message as a separate write callback sequence;
-// by the time we see the full response buffer we split on "* N FETCH".
-// Headers in mail may be RFC 2047 encoded: =?utf-8?B?...?= or =?utf-8?Q?...?=.
-static std::string decodeWords(const std::string& in) {
-    static const auto b64 = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        return c == '+' ? 62 : c == '/' ? 63 : -1;
-    };
-    std::string out;
-    size_t pos = 0;
-    bool after_word = false;
-    while (pos < in.size()) {
-        const size_t start = in.find("=?", pos);
-        size_t q1 = start == std::string::npos ? start : in.find('?', start + 2);
-        size_t q2 = q1 == std::string::npos ? q1 : in.find('?', q1 + 1);
-        size_t end = q2 == std::string::npos ? q2 : in.find("?=", q2 + 1);
-        if (end == std::string::npos) { out += in.substr(pos); break; }
-        const std::string between = in.substr(pos, start - pos);
-        // Only space separates two encoded words: it isn't part of the text.
-        if (!after_word || between.find_first_not_of(" \t\r\n") != std::string::npos) out += between;
-        const char enc = static_cast<char>(std::toupper(static_cast<unsigned char>(in[q1 + 1])));
-        const std::string text = in.substr(q2 + 1, end - q2 - 1);
-        if (enc == 'B') {
-            uint32_t bits = 0;
-            int have = 0;
-            for (char c : text) {
-                const int v = b64(c);
-                if (v < 0) continue;
-                bits = (bits << 6) | static_cast<uint32_t>(v);
-                have += 6;
-                if (have >= 8) { have -= 8; out += static_cast<char>((bits >> have) & 0xFF); }
-            }
-        } else {
-            for (size_t i = 0; i < text.size(); ++i) {
-                if (text[i] == '_') out += ' ';
-                else if (text[i] == '=' && i + 2 < text.size()) {
-                    out += static_cast<char>(std::strtol(text.substr(i + 1, 2).c_str(), nullptr, 16));
-                    i += 2;
-                } else out += text[i];
-            }
-        }
-        pos = end + 2;
-        after_word = true;
-    }
-    return out;
-}
-
-// An IMAP value: an atom, a string or NIL (empty), or a (list).
-struct ImapValue {
-    std::string text;
-    std::vector<ImapValue> list;
-};
-
-static ImapValue parseImapValue(const std::string& s, size_t& pos) {
-    ImapValue v;
-    while (pos < s.size() && s[pos] == ' ') ++pos;
-    if (pos >= s.size()) return v;
-    if (s[pos] == '(') {
-        ++pos;
-        while (pos < s.size() && s[pos] != ')') {
-            size_t before = pos;
-            v.list.push_back(parseImapValue(s, pos));
-            while (pos < s.size() && s[pos] == ' ') ++pos;
-            if (pos == before) break;
-        }
-        if (pos < s.size()) ++pos;
-    } else if (s[pos] == '"') {
-        for (++pos; pos < s.size() && s[pos] != '"'; ++pos) {
-            if (s[pos] == '\\' && pos + 1 < s.size()) ++pos;
-            v.text += s[pos];
-        }
-        if (pos < s.size()) ++pos;
-    } else {
-        while (pos < s.size() && s[pos] != ' ' && s[pos] != ')' && s[pos] != '(') v.text += s[pos++];
-        if (v.text == "NIL") v.text.clear();
-    }
-    return v;
-}
-
-// ("name" adl "mailbox" "host") ... as "name <mailbox@host>", comma-separated.
-static std::string imapAddresses(const ImapValue& v) {
-    std::string out;
-    for (const auto& a : v.list) {
-        if (a.list.size() < 4) continue;
-        const std::string addr = a.list[2].text + "@" + a.list[3].text;
-        const std::string name = decodeWords(a.list[0].text);
-        if (!out.empty()) out += ", ";
-        out += name.empty() ? addr : name + " <" + addr + ">";
-    }
-    return out;
-}
-
-// What `UID FETCH ... (UID FLAGS BODYSTRUCTURE ENVELOPE)` answers, one per line:
-// curl hands over only a command's "* " lines, which is why it's this and not the
-// raw headers, and why a value the server sends as a literal comes out empty.
-static std::vector<MailMessage> parseImapFetch(const std::string& raw) {
-    std::vector<MailMessage> msgs;
-    std::istringstream lines(raw);
-    std::string line;
-    while (std::getline(lines, line)) {
-        if (!line.starts_with("* ") || line.find(" FETCH ") == std::string::npos) continue;
-        MailMessage msg;
-        if (auto at = line.find("UID "); at != std::string::npos) msg.uid = toUint(line.substr(at + 4));
-        if (msg.uid == 0) continue;
-        if (auto at = line.find("FLAGS ("); at != std::string::npos) {
-            const auto end = line.find(')', at);
-            msg.read = line.substr(at, end - at).find("\\Seen") != std::string::npos;
-        }
-        if (auto at = line.find("BODYSTRUCTURE ("); at != std::string::npos) {
-            std::string upper = line.substr(at);
-            std::transform(upper.begin(), upper.end(), upper.begin(), ::toupper);
-            msg.has_attachment = upper.find("\"MIXED\"") != std::string::npos;
-        }
-        if (auto at = line.find("ENVELOPE ("); at != std::string::npos) {
-            size_t pos = at + 9;
-            const ImapValue env = parseImapValue(line, pos);
-            // date subject from sender reply-to to cc ...
-            if (env.list.size() >= 7) {
-                msg.date_str = env.list[0].text;
-                msg.subject  = decodeWords(env.list[1].text);
-                msg.from     = imapAddresses(env.list[2]);
-                msg.to       = imapAddresses(env.list[5]);
-                msg.cc       = imapAddresses(env.list[6]);
-            }
-        }
-        msgs.push_back(std::move(msg));
-    }
-    std::sort(msgs.begin(), msgs.end(),
-              [](const MailMessage& a, const MailMessage& b) { return a.uid > b.uid; });
-    return msgs;
-}
-
-// Fetch message body for UID; returns plain-text content.
-static bool fetchBody(const MailAccount& acct,
-                      const std::string& folder, uint32_t uid, std::string& out) {
-    CURL* curl = curl_easy_init();
-    if (!curl) return false;
-
-    std::string url = std::string(acct.imap_ssl ? "imaps" : "imap")
-                    + "://" + acct.imap_host
-                    + ":" + std::to_string(acct.imap_port)
-                    + "/" + folder + "/;UID=" + std::to_string(uid) + ";SECTION=TEXT";
-
-    std::string response;
-    Connection conn;
-    useConnection(curl, conn, acct.imap_host, acct.imap_port);
-    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERNAME,       acct.username.c_str());
-    curl_easy_setopt(curl, CURLOPT_PASSWORD,       acct.password.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  curlWrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT,        20L);
-
-    CURLcode rc = curl_easy_perform(curl);
-    curl_easy_cleanup(curl);
-    if (rc != CURLE_OK) {
-        out = "(Couldn't load this message: " + curlError(rc, conn) + ")";
-        return false;
-    }
-    out = std::move(response);
-    return true;
-}
-
-// Background sync: fetch headers for the active folder.
-static void syncFolder(const MailAccount& acct, const std::string& folder,
-                       std::function<void(std::vector<MailMessage>, std::string)> done_cb) {
-    CURL* curl = curl_easy_init();
-    if (!curl) { done_cb({}, "curl init failed"); return; }
-
-    std::string url = std::string(acct.imap_ssl ? "imaps" : "imap")
-                    + "://" + acct.imap_host
-                    + ":" + std::to_string(acct.imap_port)
-                    + "/" + folder;
-
-    std::string response;
-    Connection conn;
-    useConnection(curl, conn, acct.imap_host, acct.imap_port);
-    curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERNAME,       acct.username.c_str());
-    curl_easy_setopt(curl, CURLOPT_PASSWORD,       acct.password.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  curlWrite);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &response);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT,        30L);
-    // The newest messages: which they are, then those (without marking them read).
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "UID SEARCH ALL");
-    CURLcode rc = curl_easy_perform(curl);
-    if (rc == CURLE_OK) {
-        constexpr size_t kNewest = 50;
-        std::vector<std::string> uids;
-        if (auto at = response.find("* SEARCH"); at != std::string::npos) {
-            std::istringstream found(response.substr(at + 8, response.find('\n', at) - at - 8));
-            for (std::string uid; found >> uid;) uids.push_back(uid);
-        }
-        std::string wanted;
-        for (size_t i = uids.size() > kNewest ? uids.size() - kNewest : 0; i < uids.size(); ++i)
-            wanted += (wanted.empty() ? "" : ",") + uids[i];
-        response.clear();
-        if (!wanted.empty()) {
-            const std::string fetch = "UID FETCH " + wanted + " (UID FLAGS BODYSTRUCTURE ENVELOPE)";
-            curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, fetch.c_str());
-            rc = curl_easy_perform(curl);
-        }
-    }
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK) { done_cb({}, curlError(rc, conn)); return; }
-
-    auto msgs = parseImapFetch(response);
-    // Cache fetched headers locally
-    if (g_active_account >= 0 && g_active_account < (int)g_accounts.size()) {
-        ensureDirs(acct);
-        for (auto& m : msgs) {
-            // A body read earlier is still good: this only brought the headers.
-            std::string kept;
-            if (storeRead(folderDir(acct, folder) + "/" + std::to_string(m.uid) + ".eml", kept))
-                m.body = parseEml(kept).body;
-            cacheMessage(acct, folder, m);
-        }
-    }
-    done_cb(std::move(msgs), {});
-}
-
-// ── SMTP send ─────────────────────────────────────────────────────────────────
-
-constexpr size_t kMaxAttachment = 25u << 20;   // what mail servers commonly accept
-
-struct Attachment {
-    std::string name;
-    std::string data;
-};
-
-static bool sendSmtp(const MailAccount& acct,
-                     const std::string& to, const std::string& cc,
-                     const std::string& subject, const std::string& body,
-                     const std::vector<Attachment>& attachments,
-                     std::string& out_err) {
-    CURL* curl = curl_easy_init();
-    if (!curl) { out_err = "curl init failed"; return false; }
-
-    // Build multipart or plain message
-    std::ostringstream msg_ss;
-    msg_ss << "From: " << acct.display_name << " <" << acct.email << ">\r\n"
-           << "To: "      << to      << "\r\n";
-    if (!cc.empty()) msg_ss << "CC: " << cc << "\r\n";
-    msg_ss << "Subject: " << subject << "\r\n"
-           << "MIME-Version: 1.0\r\n";
-
-    if (attachments.empty()) {
-        msg_ss << "Content-Type: text/plain; charset=utf-8\r\n"
-               << "Content-Transfer-Encoding: 8bit\r\n"
-               << "\r\n"
-               << body << "\r\n";
-    } else {
-        std::string boundary = "----=_MailBoundary_" + std::to_string(std::time(nullptr));
-        msg_ss << "Content-Type: multipart/mixed; boundary=\"" << boundary << "\"\r\n"
-               << "\r\n"
-               << "--" << boundary << "\r\n"
-               << "Content-Type: text/plain; charset=utf-8\r\n"
-               << "Content-Transfer-Encoding: 8bit\r\n"
-               << "\r\n"
-               << body << "\r\n";
-        for (const auto& att : attachments) {
-            std::string att_name = att.name;   // it goes between quotes in a header
-            for (char& c : att_name)
-                if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20) c = '_';
-            msg_ss << "--" << boundary << "\r\n"
-                   << "Content-Type: application/octet-stream\r\n"
-                   << "Content-Disposition: attachment; filename=\"" << att_name << "\"\r\n"
-                   << "Content-Transfer-Encoding: base64\r\n"
-                   << "\r\n";
-            static const char* b64chars =
-                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            const auto* in = reinterpret_cast<const uint8_t*>(att.data.data());
-            const size_t len = att.data.size();
-            size_t col = 0;
-            for (size_t i = 0; i < len; i += 3) {
-                const size_t left = len - i;
-                uint32_t b = uint32_t{in[i]} << 16;
-                if (left > 1) b |= uint32_t{in[i + 1]} << 8;
-                if (left > 2) b |= in[i + 2];
-                msg_ss << b64chars[(b >> 18) & 63]
-                       << b64chars[(b >> 12) & 63]
-                       << (left > 1 ? b64chars[(b >> 6) & 63] : '=')
-                       << (left > 2 ? b64chars[b & 63] : '=');
-                col += 4;
-                if (col >= 76) { msg_ss << "\r\n"; col = 0; }
-            }
-            msg_ss << "\r\n";
-        }
-        msg_ss << "--" << boundary << "--\r\n";
-    }
-
-    std::string msg_data = msg_ss.str();
-    SmtpUpload upload{&msg_data, 0};
-
-    std::string smtp_url = std::string(acct.smtp_ssl ? "smtps" : "smtp")
-                         + "://" + acct.smtp_host
-                         + ":" + std::to_string(acct.smtp_port);
-
-    struct curl_slist* rcpts = nullptr;
-    // Parse comma-separated recipients
-    auto add_rcpts = [&](const std::string& field) {
-        std::istringstream ss(field);
-        std::string addr;
-        while (std::getline(ss, addr, ',')) {
-            // Trim whitespace
-            auto s = addr.find_first_not_of(" \t");
-            auto e = addr.find_last_not_of(" \t");
-            if (s != std::string::npos)
-                rcpts = curl_slist_append(rcpts, addr.substr(s, e - s + 1).c_str());
-        }
-    };
-    add_rcpts(to);
-    if (!cc.empty()) add_rcpts(cc);
-
-    std::string from_addr = "<" + acct.email + ">";
-    Connection conn;
-    useConnection(curl, conn, acct.smtp_host, acct.smtp_port);
-    curl_easy_setopt(curl, CURLOPT_URL,           smtp_url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERNAME,       acct.username.c_str());
-    curl_easy_setopt(curl, CURLOPT_PASSWORD,       acct.password.c_str());
-    curl_easy_setopt(curl, CURLOPT_MAIL_FROM,      from_addr.c_str());
-    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT,      rcpts);
-    curl_easy_setopt(curl, CURLOPT_READFUNCTION,   curlRead);
-    curl_easy_setopt(curl, CURLOPT_READDATA,       &upload);
-    curl_easy_setopt(curl, CURLOPT_UPLOAD,         1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT,        30L);
-
-    CURLcode rc = curl_easy_perform(curl);
-    curl_slist_free_all(rcpts);
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK) { out_err = curlError(rc, conn); return false; }
-    return true;
-}
-
-// ── UI helpers ────────────────────────────────────────────────────────────────
-
-// Shorten an email address like "First Last <user@host>" → "First Last"
-static std::string shortFrom(const std::string& from) {
-    if (from.empty()) return "(unknown)";
-    auto lt = from.find('<');
-    if (lt != std::string::npos && lt > 0) {
-        std::string name = from.substr(0, lt);
-        while (!name.empty() && name.back() == ' ') name.pop_back();
-        if (!name.empty()) return name;
-    }
-    // bare address — trim to 28 chars
-    auto at = from.find('@');
-    if (at != std::string::npos) return from.substr(0, at);
-    return from.size() > 28 ? from.substr(0, 25) + "…" : from;
-}
-
-// Format an RFC-822 Date string to "Jan 5" or "HH:MM" if today
-static std::string shortDate(const std::string& date_str) {
-    if (date_str.empty()) return "";
-    // Try to extract month+day from "Mon, 05 Jan 2024 12:34:56 +0000"
-    std::istringstream ss(date_str);
-    std::string tok;
-    std::vector<std::string> parts;
-    while (ss >> tok) parts.push_back(tok);
-    // Format: Day, DD Mon YYYY HH:MM:SS tz
-    if (parts.size() >= 4) {
-        std::string day = parts[1].size() == 1 ? ("0" + parts[1]) : parts[1];
-        return parts[2] + " " + day; // "Jan 05"
-    }
-    return date_str.substr(0, 10);
-}
-
-static std::string subjectPreview(const std::string& s) {
-    if (s.size() > 36) return s.substr(0, 33) + "…";
+std::string lowered(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-// ── Add Account dialog ────────────────────────────────────────────────────────
-// Builds a modal-style overlay within the right pane for entering account details.
-// Returns the root widget; caller replaces right pane content.
+Mail mailOf(const Summary& s) {
+    size_t ignored = 0;
+    const Headers h = headersOf(s.header, ignored);
+    Mail m;
+    m.uid = s.uid;
+    m.from = text(addresses(h.get("From")));
+    m.to = text(addresses(h.get("To")));
+    m.cc = text(addresses(h.get("Cc")));
+    m.reply_to = text(addresses(h.get("Reply-To")));
+    m.subject = decodeHeader(h.get("Subject"));
+    m.id = h.get("Message-ID");
+    m.references = h.get("References");
+    m.date = dateOf(h.get("Date"));
+    m.seen = s.seen;
+    m.answered = s.answered;
+    m.files = s.files;
+    return m;
+}
 
-static std::shared_ptr<Widget> buildAddAccountForm(
-    std::shared_ptr<FlexColumn> right,
-    std::function<void(MailAccount)> on_add,
-    std::function<void()>            on_cancel)
-{
-    (void)right;   // reserved for future inline placement; form is added by caller
-    auto form = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    form->setPadding(28.0f);
-    form->setGap(10.0f);
-    form->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    form->setBackgroundColor(Color{0.11f, 0.11f, 0.13f, 1.0f});
-    form->setFlexGrow(1.0f);
+// The servers of those who have many users, so that only the password is left to type.
+struct Provider { const char* domain; const char* imap; const char* smtp; uint16_t smtp_port; };
+constexpr Provider kProviders[] = {
+    {"gmail.com", "imap.gmail.com", "smtp.gmail.com", 465}, {"naver.com", "imap.naver.com", "smtp.naver.com", 465}, {"daum.net", "imap.daum.net", "smtp.daum.net", 465},
+    {"hanmail.net", "imap.daum.net", "smtp.daum.net", 465}, {"icloud.com", "imap.mail.me.com", "smtp.mail.me.com", 587}, {"me.com", "imap.mail.me.com", "smtp.mail.me.com", 587},
+    {"yahoo.com", "imap.mail.yahoo.com", "smtp.mail.yahoo.com", 465}, {"fastmail.com", "imap.fastmail.com", "smtp.fastmail.com", 465},
+};
 
-    auto add_label = [&](const char* text) {
-        auto lbl = std::make_shared<TextWidget>(text, 11.0f);
-        lbl->setColor(Color{0.65f, 0.65f, 0.65f, 1.0f});
-        form->addChild(lbl);
-    };
-    auto add_input = [&](const char* placeholder, bool password = false)
-        -> std::shared_ptr<TextInputWidget>
-    {
-        auto inp = std::make_shared<TextInputWidget>();
-        inp->setPlaceholder(placeholder);
-        inp->setFontSize(13.0f);
-        inp->setFixedSize(0.0f, 30.0f);
-        if (password) inp->setPasswordMode(true);
-        form->addChild(inp);
-        return inp;
-    };
+class App {
+public:
+    std::shared_ptr<Widget> build() {
+        accounts_ = store::accounts();
+        for (const Account& a : accounts_) sessions_.push_back(std::make_unique<Session>(a));
 
-    auto title = std::make_shared<TextWidget>("Add Email Account", 16.0f);
-    title->setColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
-    form->addChild(title);
-    form->addChild(std::make_shared<Spacer>(0, 8));
+        // ── Left ──
+        auto compose = button("✏  Compose", kBlue, [this] { write(fresh()); });
+        accounts_col_ = column({});
+        folders_col_ = column({}, 2.0f);
+        folders_col_->setPadding(8.0f);
+        auto folders = wide(std::make_shared<ScrollViewWidget>(folders_col_));
+        auto top = column({compose});
+        top->setPadding(10.0f);
+        auto bottom = column({button("⟳  Sync", kGrey, [this] { look(); sync(); }), button("Account settings", kGrey, [this] { editAccount(account_); }),
+                              button("+ Add Account", kGrey, [this] { editAccount(-1); })}, 4.0f);
+        bottom->setPadding(10.0f);
+        auto left = column({accounts_col_, top, folders, bottom});
+        left->setFixedSize(200.0f, 0.0f);
+        left->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 1.0f});
 
-    add_label("Display Name");  auto inp_name  = add_input("Your Name");
-    add_label("Email Address"); auto inp_email = add_input("you@example.com");
-    add_label("IMAP Host");     auto inp_imap  = add_input("imap.example.com");
-    add_label("IMAP Port");     auto inp_iport = add_input("993");
-    add_label("SMTP Host");     auto inp_smtp  = add_input("smtp.example.com");
-    add_label("SMTP Port");     auto inp_sport = add_input("587");
-    add_label("Username");      auto inp_user  = add_input("username");
-    add_label("Password");      auto inp_pass  = add_input("••••••••", true);
+        // ── Middle ──
+        title_ = label("", 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+        title_->setFontWeight(600);
+        title_row_ = row({});
+        title_row_->setPadding(10.0f);
+        search_ = std::make_shared<TextInputWidget>();
+        search_->setPlaceholder("Search this folder…");
+        search_->setFontSize(13.0f);
+        search_->setFixedSize(0.0f, 28.0f);
+        search_->setBackgroundColor(Color{0.17f, 0.17f, 0.20f, 1.0f});
+        search_->setBorderRadius(6.0f);
+        search_->setPadding(6.0f);
+        search_->setAccessibilityLabel("Search this folder");
+        search_->setOnSubmit([this](const std::string& q) { find(q); });
+        search_->setOnChanged([this](const std::string& q) { if (q.empty() && !query_.empty()) find(""); });
+        auto search = column({search_});
+        search->setPadding(8.0f);
+        list_col_ = column({}, 1.0f);
+        list_ = wide(std::make_shared<ScrollViewWidget>(list_col_));
+        status_ = label("", 10.0f, kDim);
+        status_->setPadding(6.0f);
+        auto middle = column({title_row_, search, list_, status_});
+        middle->setFixedSize(310.0f, 0.0f);
+        middle->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
 
-    form->addChild(std::make_shared<Spacer>(0, 8));
+        // ── Right ──
+        right_ = wide(column({}));
+        right_->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
 
-    // Buttons row
-    auto btn_row = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});
-    btn_row->setGap(10.0f);
-
-    auto cancel_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("Cancel", 13.0f),
-        [on_cancel]() { on_cancel(); });
-    cancel_btn->setFixedSize(80.0f, 30.0f);
-
-    auto add_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("Add Account", 13.0f),
-        [=, on_add=on_add]() {
-            MailAccount a;
-            a.display_name = inp_name->getText();
-            a.email        = inp_email->getText();
-            a.imap_host    = inp_imap->getText();
-            a.smtp_host    = inp_smtp->getText();
-            a.username     = inp_user->getText();
-            a.password     = inp_pass->getText();
-            try { a.imap_port = static_cast<uint16_t>(std::stoul(inp_iport->getText())); }
-            catch (...) { a.imap_port = 993; }
-            try { a.smtp_port = static_cast<uint16_t>(std::stoul(inp_sport->getText())); }
-            catch (...) { a.smtp_port = 587; }
-            a.imap_ssl = (a.imap_port == 993);
-            a.smtp_ssl = (a.smtp_port == 465);
-            // Derive a safe ID slug from the email
-            a.id = a.email;
-            for (char& c : a.id)
-                if (c == '@' || c == '.' || c == '+') c = '_';
-            if (!a.email.empty() && !a.imap_host.empty())
-                on_add(std::move(a));
+        auto root = std::make_shared<FlexRow>(Widgets{left, middle, right_});
+        root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
+        XApplication::setOnFrame([this] { frame(); });
+        XApplication::setOnCloseRequest([this] {
+            keepDraft();
+            XApplication::closeWindow();
         });
-    add_btn->setFixedSize(120.0f, 30.0f);
-
-    btn_row->addChild(cancel_btn);
-    btn_row->addChild(add_btn);
-    form->addChild(btn_row);
-
-    return form;
-}
-
-// A sync finished, on the UI thread. A failure says why and leaves what's shown.
-static std::string g_sync_error;
-
-static void finishSync(std::vector<MailMessage> msgs, std::string err) {
-    g_sync_error = std::move(err);
-    if (g_sync_error.empty()) {
-        std::lock_guard<std::mutex> lock(g_msg_mutex);
-        g_messages = std::move(msgs);
+        useAccount(accounts_.empty() ? -1 : 0);
+        return root;
     }
-    g_syncing = false;
-    if (g_rebuild_msg_list) g_rebuild_msg_list();
-}
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+    void start(XBusClient& bus, const std::string& open) {
+        XApplication::setTitle("Mail");
+        for (const char* mime : {"message/rfc822", "x-scheme-handler/mailto"}) {
+            MimeSetDefaultRequest req{};
+            per::put(req.mime_type_, mime);
+            per::put(req.app_id_, "com.freebsdx.mail");
+            bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
+        }
+        // A mailto: link opened while this window runs.
+        bus.OnBroadcast([this](const XBusMessage& m) {
+            if (std::strcmp(m.service_name_, "com.freebsdx.Shell") != 0 || m.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
+            ShellLaunchRequest req{};
+            std::memcpy(&req, m.payload_, sizeof(req));
+            req.app_id_[sizeof(req.app_id_) - 1] = '\0';
+            req.file_path_[sizeof(req.file_path_) - 1] = '\0';
+            if (std::strcmp(req.app_id_, "com.freebsdx.mail") == 0 && std::strncmp(req.file_path_, "mailto:", 7) == 0) writeTo(req.file_path_);
+        });
+        // A message dragged out of Files comes open. From elsewhere it's a path this sandbox
+        // can't open: ask through the picker. A mailto: link needs no file.
+        XApplication::setOnDrop("text/uri-list", [this, &bus](float, float, const std::string& uri) {
+            std::string path = uri.substr(0, uri.find_first_of("\r\n"));
+            if (path.starts_with("file://")) path = path.substr(7);
+            if (path.starts_with("mailto:")) return writeTo(path);
+            const auto fd = XApplication::takeDroppedFile();
+            std::string data;
+            if (draft_) {                                     // while writing, a file goes along
+                if (fd && readAllFd(fd.get(), data, kMostFiles)) attach(path.substr(path.find_last_of('/') + 1), std::move(data));
+                return;
+            }
+            if (!path.ends_with(".eml")) return;
+            if (fd) {
+                if (readAllFd(fd.get(), data)) showFile(std::move(data));
+                return;
+            }
+            XFileDialog::pickToOpen(bus, "Open Message", path.substr(0, path.find_last_of('/')), [this](XFileDialog::Picked p) {
+                std::string text;
+                if (p.fd && readAllFd(p.fd.get(), text)) showFile(std::move(text));
+            });
+        });
+        // From the command line (read before the sandbox began).
+        if (open.starts_with("mailto:")) writeTo(open);
+        else if (!open.empty()) showFile(open);
+        look();
+        sync();
+    }
+
+private:
+    // ── Accounts ────────────────────────────────────────────────────────────
+
+    [[nodiscard]] bool any() const { return account_ >= 0 && account_ < static_cast<int>(accounts_.size()); }
+    [[nodiscard]] const Account& account() const { return accounts_[static_cast<size_t>(account_)]; }
+    [[nodiscard]] Session& session() { return *sessions_[static_cast<size_t>(account_)]; }
+
+    void useAccount(int i) {
+        account_ = i;
+        folders_.clear();
+        folder_ = {"INBOX", "Inbox", Folder::Is::Inbox};
+        accounts_col_->clearChildren();
+        if (!any()) accounts_col_->addChild(label("No account", 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
+        else if (accounts_.size() == 1) accounts_col_->addChild(label(account().email, 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
+        else {
+            std::vector<std::string> names;
+            for (const Account& a : accounts_) names.push_back(a.email);
+            auto choose = std::make_shared<DropdownWidget>(names, i, [this](int to) { keepDraft(); useAccount(to); sync(); });
+            choose->setAccessibilityLabel("Account");
+            accounts_col_->addChild(choose);
+        }
+        accounts_col_->setPadding(10.0f);
+        showFolders();
+        openFolder(folder_);
+    }
+
+    void editAccount(int which) {
+        if (which >= static_cast<int>(accounts_.size())) return;
+        keepDraft();
+        close();
+        const bool is_new = which < 0;
+        const Account old = is_new ? Account{} : accounts_[static_cast<size_t>(which)];
+        auto form = column({}, 6.0f);
+        form->setPadding(28.0f);
+        form->addChild(label(is_new ? "Add Email Account" : "Account Settings", 16.0f, {1.0f, 1.0f, 1.0f, 1.0f}));
+        form->addChild(std::make_shared<Spacer>(0, 6));
+        const auto field = [&form](const char* name, const std::string& value, const char* hint, bool secret = false) {
+            auto in = std::make_shared<TextInputWidget>(value);
+            in->setPlaceholder(hint);
+            in->setFontSize(13.0f);
+            in->setFixedSize(0.0f, 28.0f);
+            in->setPadding(6.0f);
+            in->setBorderRadius(6.0f);
+            in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+            in->setPasswordMode(secret);
+            in->setAccessibilityLabel(name);
+            form->addChild(label(name, 11.0f, {0.65f, 0.65f, 0.65f, 1.0f}));
+            form->addChild(in);
+            return in;
+        };
+        auto name = field("Your name", old.display_name, "As others see it");
+        auto email = field("Email address", old.email, "you@example.com");
+        auto password = field("Password", old.password, "Some services want an \"app password\"", true);
+        auto imap = field("Incoming server (IMAP)", old.imap_host, "imap.example.com");
+        auto imap_port = field("Incoming port", std::to_string(old.imap_port), "993");
+        auto smtp = field("Outgoing server (SMTP)", old.smtp_host, "smtp.example.com");
+        auto smtp_port = field("Outgoing port", std::to_string(old.smtp_port), "465");
+        auto user = field("User name", old.username, "Usually the email address");
+        name->setAutofocus(true);
+        email->setOnChanged([=](const std::string& v) {       // (of a service we know)
+            const auto at = v.rfind('@');
+            for (const Provider& p : kProviders)
+                if (at != std::string::npos && lowered(v.substr(at + 1)) == p.domain) {
+                    imap->setText(p.imap); imap_port->setText("993");
+                    smtp->setText(p.smtp); smtp_port->setText(std::to_string(p.smtp_port));
+                    user->setText(v);
+                }
+        });
+        auto wrong = label("", 12.0f, kWrong);
+        auto buttons = row({button(is_new ? "Add Account" : "Save", kBlue, [=, this] {
+            Account a = old;
+            a.display_name = name->text();
+            a.email = trimmed(email->text());
+            a.password = password->text();
+            a.imap_host = trimmed(imap->text());
+            a.smtp_host = trimmed(smtp->text());
+            a.username = trimmed(user->text()).empty() ? a.email : trimmed(user->text());
+            const long long in = per::intOr(trimmed(imap_port->text()), 1, 65535, 0), out = per::intOr(trimmed(smtp_port->text()), 1, 65535, 0);
+            if (!plausible({"", a.email})) return wrong->setText("Enter the email address.");
+            if (a.imap_host.empty() || a.smtp_host.empty()) return wrong->setText("Enter both servers: your mail service says which they are.");
+            if (!in || !out) return wrong->setText("A port is a number, such as 993.");
+            if (in != old.imap_port || is_new) a.imap_ssl = in == 993;
+            if (out != old.smtp_port || is_new) a.smtp_ssl = out == 465;
+            a.imap_port = static_cast<uint16_t>(in);
+            a.smtp_port = static_cast<uint16_t>(out);
+            if (is_new) {
+                a.id.clear();
+                for (const char c : a.email) a.id += std::isalnum(static_cast<unsigned char>(c)) ? c : '_';
+                while (std::any_of(accounts_.begin(), accounts_.end(), [&](const Account& x) { return x.id == a.id; })) a.id += "_";
+            }
+            std::vector<Account> all = accounts_;
+            if (is_new) all.push_back(a); else all[static_cast<size_t>(which)] = a;
+            if (!store::save(all)) return wrong->setText("The account couldn't be saved. Is the disk full?");
+            accounts_ = std::move(all);
+            const size_t i = is_new ? accounts_.size() - 1 : static_cast<size_t>(which);
+            if (is_new) sessions_.emplace_back();
+            sessions_[i] = std::make_unique<Session>(a);
+            useAccount(static_cast<int>(i));
+            look();
+            sync();
+        }), button("Cancel", kGrey, [this] { showRight(); })});
+        if (!is_new)
+            buttons->addChild(button("Remove", kRed, [=, this] {
+                Dialog::confirm("Remove this account?", old.email + " and its drafts are taken off this computer. Its mail stays on the server.", "Remove", [=, this] {
+                    for (const Draft& d : store::drafts(old)) store::remove(old, d.id);
+                    accounts_.erase(accounts_.begin() + which);
+                    sessions_.erase(sessions_.begin() + which);
+                    looked_.erase(old.id);
+                    (void)store::save(accounts_);
+                    useAccount(accounts_.empty() ? -1 : 0);
+                    sync();
+                });
+            }));
+        form->addChild(std::make_shared<Spacer>(0, 6));
+        form->addChild(buttons);
+        form->addChild(wrong);
+        right_->clearChildren();
+        right_->addChild(wide(std::make_shared<ScrollViewWidget>(form)));
+    }
+
+    static std::string trimmed(const std::string& s) {
+        const auto a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+        return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    }
+
+    // ── Folders ─────────────────────────────────────────────────────────────
+
+    static std::string nameOf(const Folder& f) {
+        switch (f.is) {
+            case Folder::Is::Inbox: return "Inbox";
+            case Folder::Is::Sent: return "Sent";
+            case Folder::Is::Drafts: return "Drafts";
+            case Folder::Is::Trash: return "Trash";
+            case Folder::Is::Junk: return "Junk";
+            case Folder::Is::Archive: return "Archive";
+            case Folder::Is::All: return "All mail";
+            default: return f.shown;
+        }
+    }
+    [[nodiscard]] const Folder* folderFor(Folder::Is is) const {
+        for (const Folder& f : folders_) if (f.is == is) return &f;
+        return nullptr;
+    }
+
+    void showFolders() {
+        folders_col_->clearChildren();
+        if (!any()) return;
+        // Until the server has said: its inbox, and the drafts kept here.
+        const std::vector<Folder> some = folders_.empty() ? std::vector<Folder>{{"INBOX", "Inbox", Folder::Is::Inbox}, {"", "Drafts", Folder::Is::Drafts}} : folders_;
+        bool drafts = false;
+        for (const Folder& f : some) drafts |= f.is == Folder::Is::Drafts;
+        for (const Folder& f : some) folderRow(f);
+        if (!drafts) folderRow({"", "Drafts", Folder::Is::Drafts});
+    }
+    void folderRow(const Folder& f) {
+        if (!f.opens) return;
+        static constexpr const char* kIcons[] = {"🗀", "📥", "📤", "✏", "🗑", "⚠", "🗄", "📚"};
+        const bool here = f.name == folder_.name && f.is == folder_.is;
+        auto name = label(per::cut(nameOf(f), 26), 13.0f, here ? Color{1.0f, 1.0f, 1.0f, 1.0f} : Color{0.75f, 0.75f, 0.75f, 1.0f});
+        auto r = row({label(kIcons[static_cast<size_t>(f.is)], 13.0f, {1.0f, 1.0f, 1.0f, 1.0f}), wide(name)});
+        if (f.unseen > 0 && f.is != Folder::Is::Drafts && f.is != Folder::Is::Trash) r->addChild(label(std::to_string(f.unseen), 11.0f, {0.45f, 0.70f, 1.0f, 1.0f}));
+        r->setFixedSize(0.0f, 30.0f);
+        r->setPadding(6.0f);
+        auto b = std::make_shared<ButtonWidget>(r, [this, f] { keepDraft(); openFolder(f); sync(); });
+        b->setFixedSize(0.0f, 30.0f);
+        b->setBorderRadius(6.0f);
+        b->setBackgroundColor(here ? Color{0.18f, 0.28f, 0.44f, 1.0f} : kClear);
+        b->setAccessibilityLabel(nameOf(f) + (f.unseen > 0 ? ", " + std::to_string(f.unseen) + " unread" : ""));
+        folders_col_->addChild(b);
+    }
+
+    void openFolder(const Folder& f) {
+        folder_ = f;
+        query_.clear();
+        search_->setText("");
+        ++view_;
+        uids_.clear();
+        uids_known_ = false;
+        read_.clear();                     // (their numbers are another folder's)
+        gone_.clear();
+        error_.clear();
+        kept_ = any() && !f.name.empty() ? store::folder(account(), f.name) : Kept{};
+        close();
+        list_->scrollToTop();
+        showFolders();
+        showList();
+    }
+
+    void find(const std::string& q) {
+        if (!any() || folder_.name.empty()) return;
+        query_ = trimmed(q);
+        ++view_;
+        uids_.clear();
+        uids_known_ = false;
+        kept_.mails = query_.empty() ? store::folder(account(), folder_.name).mails : std::vector<Mail>{};
+        close();
+        list_->scrollToTop();
+        showList();
+        sync();
+    }
+
+    // ── Asking the server ───────────────────────────────────────────────────
+
+    // The folder shown: what's in it now, and the newest of that (as many as are shown).
+    void sync() {
+        if (!any()) return;
+        const uint64_t view = view_;
+        const Account a = account();
+        const bool want_folders = folders_.empty();
+        const std::string name = folder_.name, query = query_;
+        Kept have = kept_;
+        const size_t most = std::max(kPage, have.mails.size());
+        busy(+1);
+        session().run([=, this, have = std::move(have)](Imap* imap, const std::string& why) mutable {
+            std::string error = why;
+            std::vector<Folder> folders;
+            std::vector<uint32_t> uids;
+            if (imap && want_folders && !imap->folders(folders)) error = imap->error();
+            if (imap && !name.empty() && error.empty()) {
+                uint32_t validity = 0;
+                if (!imap->select(name, validity) || !imap->search(query, uids)) error = imap->error();
+                else {
+                    if (validity != have.validity) have = {validity, {}};       // (its numbers start again)
+                    if (!newest(*imap, uids, most, have.mails)) error = imap->error();
+                    else if (query.empty()) store::keep(a, name, have);
+                }
+            }
+            XApplication::post([=, this, folders = std::move(folders), uids = std::move(uids), have = std::move(have)]() mutable {
+                busy(-1);
+                const bool same = any() && account().id == a.id;
+                if (same && !folders.empty()) {
+                    folders_ = std::move(folders);
+                    for (const Folder& f : folders_) if (f.is == folder_.is && f.is != Folder::Is::Other && folder_.name != f.name) { folder_ = f; sync(); }
+                    showFolders();
+                    countUnseen();
+                }
+                if (view != view_) return;
+                error_ = error;
+                if (error.empty() && !name.empty()) {
+                    uids_ = std::move(uids);
+                    uids_known_ = true;
+                    // (What was read or deleted here meanwhile is so, whatever it said.)
+                    for (Mail& m : have.mails) if (read_.contains(m.uid)) m.seen = true;
+                    std::erase_if(have.mails, [this](const Mail& m) { return gone_.contains(m.uid); });
+                    kept_ = std::move(have);
+                }
+                showList();
+            });
+        });
+    }
+
+    // On the session's thread: `mails` becomes the newest `most` of `uids`, fetching only
+    // what isn't there yet, and whether the others are read.
+    static bool newest(Imap& imap, const std::vector<uint32_t>& uids, size_t most, std::vector<Mail>& mails) {
+        std::map<uint32_t, Mail> known;
+        for (Mail& m : mails) known.emplace(m.uid, std::move(m));
+        mails.clear();
+        const std::vector<uint32_t> want(uids.end() - static_cast<std::ptrdiff_t>(std::min(most, uids.size())), uids.end());
+        std::vector<uint32_t> fresh, old;
+        for (const uint32_t u : want) (known.contains(u) ? old : fresh).push_back(u);
+        std::vector<Summary> got;
+        if (!old.empty()) {
+            if (!imap.flags(old, got)) return false;
+            for (const Summary& s : got) { known[s.uid].seen = s.seen; known[s.uid].answered = s.answered; }
+        }
+        if (!fresh.empty()) {
+            if (!imap.summaries(fresh, got)) return false;
+            for (const Summary& s : got) known[s.uid] = mailOf(s);
+        }
+        for (auto it = want.rbegin(); it != want.rend(); ++it)
+            if (const auto k = known.find(*it); k != known.end() && k->second.uid) mails.push_back(std::move(k->second));
+        return true;
+    }
+
+    // The list is near its end: the next ones.
+    void more() {
+        if (!any() || more_busy_ || !uids_known_ || kept_.mails.empty() || folder_.name.empty()) return;
+        const uint32_t last = kept_.mails.back().uid;
+        std::vector<uint32_t> next(uids_.begin(), std::lower_bound(uids_.begin(), uids_.end(), last));
+        if (next.empty()) return;
+        if (next.size() > kPage) next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kPage));
+        more_busy_ = true;
+        busy(+1);
+        session().run([this, view = view_, name = folder_.name, next](Imap* imap, const std::string& why) {
+            std::string error = why;
+            std::vector<Summary> got;
+            uint32_t validity = 0;
+            if (imap && (!imap->select(name, validity) || !imap->summaries(next, got))) error = imap->error();
+            XApplication::post([=, this] {
+                busy(-1);
+                more_busy_ = false;
+                if (view != view_) return;
+                error_ = error;
+                std::vector<Mail> older;
+                for (const Summary& s : got) older.push_back(mailOf(s));
+                std::sort(older.begin(), older.end(), [](const Mail& x, const Mail& y) { return x.uid > y.uid; });
+                for (Mail& m : older) if (m.uid < kept_.mails.back().uid && !gone_.contains(m.uid)) kept_.mails.push_back(std::move(m));
+                if (got.empty()) uids_known_ = false;             // (don't ask again and again)
+                showList();
+            });
+        });
+    }
+
+    void countUnseen() {
+        if (!any()) return;
+        std::vector<std::string> names;
+        for (const Folder& f : folders_)
+            if (f.opens && f.is != Folder::Is::Drafts && f.is != Folder::Is::Trash && f.is != Folder::Is::Sent && f.is != Folder::Is::All && names.size() < 40) names.push_back(f.name);
+        session().run([this, names, id = account().id](Imap* imap, const std::string&) {
+            std::map<std::string, int> found;
+            for (const std::string& n : names) {
+                int c = 0;
+                if (!imap || imap->broken()) return;
+                if (imap->unseen(n, c)) found[n] = c;
+            }
+            XApplication::post([this, found, id] {
+                if (!any() || account().id != id) return;
+                bool changed = false;
+                for (Folder& f : folders_)
+                    if (const auto it = found.find(f.name); it != found.end() && f.unseen != it->second) { f.unseen = it->second; changed = true; }
+                if (changed) showFolders();
+            });
+        });
+    }
+
+    // New mail in any account's inbox since the last look. The first only notes what's there.
+    void look() {
+        look_at_ = Clock::now() + kLook;
+        for (size_t i = 0; i < accounts_.size(); ++i) {
+            const bool shown = static_cast<int>(i) == account_ && folder_.is == Folder::Is::Inbox;
+            const auto before = looked_.find(accounts_[i].id);
+            const uint32_t last = before == looked_.end() ? 0 : before->second;
+            const bool first = before == looked_.end();
+            sessions_[i]->run([this, id = accounts_[i].id, last, first, shown](Imap* imap, const std::string&) {
+                uint32_t validity = 0, top = last;
+                std::vector<uint32_t> uids;
+                std::vector<Summary> got;
+                if (!imap || !imap->select("INBOX", validity) || !imap->search("", uids)) return;
+                if (!uids.empty()) top = std::max(top, uids.back());
+                std::erase_if(uids, [last](uint32_t u) { return u <= last; });
+                if (!first && !uids.empty() && uids.size() <= 200 && !imap->summaries(uids, got)) return;
+                std::vector<Mail> fresh;
+                for (const Summary& s : got) if (!s.seen) fresh.push_back(mailOf(s));
+                XApplication::post([this, id, top, first, shown, fresh] {
+                    looked_[id] = top;
+                    if (first || fresh.empty()) return;
+                    notify(fresh);
+                    if (shown && any() && account().id == id && query_.empty()) sync();
+                    countUnseen();
+                });
+            });
+        }
+    }
+
+    static void notify(const std::vector<Mail>& fresh) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        for (size_t i = 0; i < (fresh.size() > 3 ? 1 : fresh.size()); ++i) {
+            NotificationPayload p{};
+            per::put(p.app_name_, "Mail");
+            per::put(p.title_, fresh.size() > 3 ? count(fresh.size(), "new message") : senderOf(fresh[i]));
+            per::put(p.message_, fresh.size() > 3 ? "From " + senderOf(fresh[0]) + " and others" : subjectOf(fresh[i]));
+            bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)}, nullptr);
+        }
+    }
+
+    void busy(int by) {
+        busy_ += by;
+        showStatus();
+    }
+
+    // ── The list ────────────────────────────────────────────────────────────
+
+    static std::string subjectOf(const Mail& m) { return m.subject.empty() ? "(no subject)" : m.subject; }
+    static std::string senderOf(const Mail& m) {
+        const auto a = addresses(m.from);
+        return a.empty() ? "(unknown)" : a[0].shown();
+    }
+
+    void showStatus() {
+        std::string s;
+        if (!any()) s = "";
+        else if (!error_.empty()) s = "Sync failed: " + error_;
+        else {
+            s = uids_known_ ? count(uids_.size() + drafts_.size(), "message") : kept_.mails.empty() ? "" : count(kept_.mails.size(), "message");
+            if (!query_.empty() && uids_known_) s = count(uids_.size(), "message") + " found";
+            if (busy_) s += s.empty() ? "Syncing…" : "  ⟳";
+        }
+        status_->setColor(error_.empty() ? kDim : kWrong);
+        if (status_->getText() != s) status_->setText(s);
+    }
+
+    void showList() {
+        title_row_->clearChildren();
+        title_->setText(any() ? nameOf(folder_) : "Mail");
+        title_row_->addChild(wide(title_));
+        if (folder_.is == Folder::Is::Trash && !kept_.mails.empty() && query_.empty()) title_row_->addChild(button("Empty Trash", kRed, [this] { emptyTrash(); }));
+        list_col_->clearChildren();
+        drafts_ = any() && folder_.is == Folder::Is::Drafts && query_.empty() ? store::drafts(account()) : std::vector<Draft>{};
+        for (const Draft& d : drafts_) {
+            Mail m;
+            m.to = d.to;
+            m.subject = d.subject.empty() ? d.body.substr(0, d.body.find('\n')) : d.subject;
+            m.date = d.changed;
+            m.files = !d.files.empty();
+            m.seen = true;
+            listRow(m, draft_ && draft_->id == d.id, "Draft" + (d.to.empty() ? "" : " to " + shownList(d.to)), [this, d] {
+                Draft whole = d;
+                if (!store::loadFiles(account(), whole)) return Toast::show("This draft's files couldn't be read"), void();
+                write(std::move(whole));
+            });
+        }
+        showStatus();
+        const bool outgoing = folder_.is == Folder::Is::Sent || folder_.is == Folder::Is::Drafts;
+        for (const Mail& m : kept_.mails)
+            listRow(m, open_uid_ == m.uid, outgoing ? "To: " + shownList(m.to) : senderOf(m), [this, uid = m.uid] { open(uid); });
+        if (kept_.mails.empty() && drafts_.empty() && any()) {
+            auto none = label(busy_ && !uids_known_ ? "Syncing…" : !query_.empty() ? "Nothing found" : "No messages", 12.0f, kDim);
+            none->setPadding(14.0f);
+            list_col_->addChild(none);
+        }
+    }
+    static std::string shownList(const std::string& list) {
+        std::string out;
+        for (const Address& a : addresses(list)) out += (out.empty() ? "" : ", ") + a.shown();
+        return out.empty() ? list : out;
+    }
+    void listRow(const Mail& m, bool here, const std::string& who, std::function<void()> then) {
+        auto dot = column({});
+        dot->setFixedSize(6.0f, 6.0f);
+        dot->setBorderRadius(3.0f);
+        dot->setBackgroundColor(m.seen ? kClear : Color{0.3f, 0.6f, 1.0f, 1.0f});
+        auto from = label(per::cut(who, 28), 13.0f, {1.0f, 1.0f, 1.0f, m.seen ? 0.75f : 1.0f});
+        from->setFontWeight(m.seen ? 400 : 600);
+        auto text = wide(column({from, label(per::cut(subjectOf(m), 36), 11.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 3.0f));
+        auto side = std::make_shared<FlexColumn>(Widgets{label(shortDate(m.date), 10.0f, kDim)});
+        side->setCrossAxisAlignment(CrossAxisAlignment::End);
+        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? "↩ " : "") + (m.files ? "file" : ""), 10.0f, kDim));
+        auto r = row({dot, text, side});
+        r->setFixedSize(0.0f, 56.0f);
+        r->setPadding(10.0f);
+        auto b = std::make_shared<ButtonWidget>(r, std::move(then));
+        b->setBackgroundColor(here ? Color{0.16f, 0.28f, 0.50f, 1.0f} : !m.seen ? Color{0.14f, 0.14f, 0.18f, 1.0f} : Color{0.12f, 0.12f, 0.14f, 1.0f});
+        b->setAccessibilityLabel((m.seen ? "" : "Unread, ") + who + ", " + subjectOf(m) + ", " + shortDate(m.date));
+        list_col_->addChild(b);
+    }
+
+    // ── Reading ─────────────────────────────────────────────────────────────
+
+    void close() {
+        open_uid_ = 0;
+        message_.reset();
+        showRight();
+    }
+
+    Mail* find(uint32_t uid) {
+        for (Mail& m : kept_.mails) if (m.uid == uid) return &m;
+        return nullptr;
+    }
+
+    void open(uint32_t uid) {
+        Mail* m = find(uid);
+        if (!m || !any()) return;
+        keepDraft();
+        open_uid_ = uid;
+        message_.reset();
+        reading_ = *m;
+        load_error_.clear();
+        if (!m->seen) mark(uid, true);
+        std::string raw;
+        if (store::message(account(), folder_.name, uid, raw)) message_ = std::make_shared<Message>(mail::read(raw));
+        else {
+            session().runFirst([this, uid, a = account(), name = folder_.name, view = view_](Imap* imap, const std::string& why) {
+                std::string error = why, whole;
+                uint32_t validity = 0;
+                if (imap && (!imap->select(name, validity) || !imap->message(uid, whole))) error = imap->error();
+                std::shared_ptr<Message> read;
+                if (error.empty()) {
+                    store::keepMessage(a, name, uid, whole);
+                    read = std::make_shared<Message>(mail::read(whole));
+                }
+                XApplication::post([this, uid, view, error, read] {
+                    if (view != view_ || uid != open_uid_) return;
+                    message_ = read;
+                    load_error_ = error;
+                    showRight();
+                });
+            });
+        }
+        showRight();
+        showList();
+    }
+
+    // A message from a file: shown, and in no folder.
+    void showFile(std::string raw) {
+        keepDraft();
+        open_uid_ = 0;
+        message_ = std::make_shared<Message>(mail::read(raw));
+        Summary s;
+        for (const auto& [k, v] : message_->headers.list) s.header += k + ": " + v + "\r\n";
+        reading_ = mailOf(s);
+        load_error_.clear();
+        showRight();
+        showList();
+    }
+
+    void mark(uint32_t uid, bool seen) {
+        if (Mail* m = find(uid)) m->seen = seen;
+        if (reading_.uid == uid) reading_.seen = seen;
+        if (seen) read_.insert(uid); else read_.erase(uid);
+        act([uid, seen](Imap& imap) { return imap.mark({uid}, "\\Seen", seen); }, [this, uid] {
+            read_.erase(uid);                    // it knows: what it says next counts
+            countUnseen();
+        });
+    }
+
+    // Something done to the folder that's open; a failure is said, and the list read again.
+    void act(std::function<bool(Imap&)> what, std::function<void()> then = {}) {
+        busy(+1);
+        session().runFirst([this, what = std::move(what), then = std::move(then), name = folder_.name](Imap* imap, const std::string& why) {
+            std::string error = why;
+            uint32_t validity = 0;
+            if (imap && (!imap->select(name, validity) || !what(*imap))) error = imap->error();
+            XApplication::post([this, error, then] {
+                busy(-1);
+                if (error.empty()) { if (then) then(); return; }
+                read_.clear();
+                gone_.clear();
+                Toast::show("That didn't work: " + error, 6000);
+                sync();
+            });
+        });
+    }
+
+    void moveTo(uint32_t uid, const std::string& to, bool create, const std::string& said) {
+        gone_.insert(uid);
+        std::erase_if(kept_.mails, [uid](const Mail& m) { return m.uid == uid; });
+        std::erase(uids_, uid);
+        store::forget(account(), folder_.name, uid);
+        act([uid, to, create](Imap& imap) {
+            if (create) (void)imap.create(to);
+            return imap.move({uid}, to);
+        }, [this, said, create] {
+            Toast::show(said);
+            if (create) { folders_.clear(); sync(); }
+            countUnseen();
+        });
+        close();
+        showList();
+    }
+    void remove(uint32_t uid) {
+        if (folders_.empty()) return Toast::show("Not connected to the server: nothing can be deleted now"), void();
+        const Folder* trash = folderFor(Folder::Is::Trash);
+        moveTo(uid, trash ? trash->name : "Trash", !trash, "Moved to Trash");
+    }
+    void emptyTrash() {
+        Dialog::confirm("Empty the Trash?", count(uids_known_ ? uids_.size() : kept_.mails.size(), "message") + " will be gone for good, from the server too.", "Empty Trash", [this] {
+            if (folder_.is != Folder::Is::Trash) return;
+            for (const Mail& m : kept_.mails) store::forget(account(), folder_.name, m.uid);
+            kept_.mails.clear();
+            uids_.clear();
+            close();
+            showList();
+            act([](Imap& imap) { return imap.empty(); }, [this] { Toast::show("The Trash is empty"); sync(); });
+        });
+    }
+
+    void showRight() {
+        right_->clearChildren();
+        link_ = nullptr;
+        if (draft_) return showForm();
+        if (!message_ && !open_uid_) {
+            auto none = label(accounts_.empty() ? "Add an account to get started" : "Select a message", 14.0f, {0.50f, 0.50f, 0.50f, 1.0f});
+            none->setPadding(40.0f);
+            right_->addChild(none);
+            return;
+        }
+        const Mail& m = reading_;
+        auto subject = label(subjectOf(m), 16.0f, {1.0f, 1.0f, 1.0f, 1.0f});
+        subject->setFontWeight(600);
+        auto head = column({subject, label("From: " + m.from, 12.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 4.0f);
+        if (!m.to.empty()) head->addChild(label("To: " + m.to, 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
+        if (!m.cc.empty()) head->addChild(label("Cc: " + m.cc, 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
+        if (m.date) head->addChild(label(longDate(m.date), 11.0f, kDim));
+        head->setPadding(16.0f);
+        head->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        right_->addChild(head);
+
+        auto buttons = row({});
+        buttons->setPadding(8.0f);
+        if (folder_.is == Folder::Is::Drafts && open_uid_) buttons->addChild(button("✏ Edit", kBlue, [this] { editServerDraft(); }));
+        else {
+            buttons->addChild(button("↩ Reply", kGrey, [this] { reply(false); }));
+            buttons->addChild(button("Reply all", kGrey, [this] { reply(true); }));
+            buttons->addChild(button("→ Forward", kGrey, [this] { forward(); }));
+        }
+        if (open_uid_) {
+            buttons->addChild(button(m.seen ? "Mark unread" : "Mark read", kGrey, [this] {
+                mark(open_uid_, !reading_.seen);
+                showRight();
+                showList();
+            }));
+            std::vector<MenuItem> places;
+            for (const Folder& f : folders_)
+                if (f.opens && f.name != folder_.name && f.is != Folder::Is::All && f.is != Folder::Is::Drafts)
+                    places.push_back({nameOf(f), [this, f, uid = open_uid_] { if (uid == open_uid_) moveTo(uid, f.name, false, "Moved to " + nameOf(f)); }});
+            if (!places.empty()) buttons->addChild(button("Move to…", kGrey, [places] {
+                float x = 0, y = 0;
+                XApplication::cursorPosition(x, y);
+                Menu::showAt(x, y, places);
+            }));
+            if (folder_.is != Folder::Is::Trash) buttons->addChild(button("Delete", kRed, [this] { remove(open_uid_); }));
+        }
+        right_->addChild(buttons);
+
+        if (message_ && !message_->files.empty()) {
+            auto files = column({}, 4.0f);
+            files->setPadding(8.0f);
+            for (size_t i = 0; i < message_->files.size(); ++i) {
+                const File& f = message_->files[i];
+                auto open = button("Open", kGrey, [this, i] { openFile(i); });
+                auto save = button("Save…", kGrey, [this, i] { saveFile(i); });
+                open->setAccessibilityLabel("Open " + f.name);
+                save->setAccessibilityLabel("Save " + f.name);
+                files->addChild(row({wide(label(per::cut(f.name, 60) + "  (" + sizeText(f.data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})), open, save}));
+            }
+            if (message_->files.size() > 4) {
+                auto some = std::make_shared<ScrollViewWidget>(files);
+                some->setFixedSize(0.0f, 140.0f);
+                right_->addChild(some);
+            } else right_->addChild(files);
+        }
+        const std::string text = message_ ? (message_->text.empty() ? "(This message has no text.)" : message_->text)
+                                          : load_error_.empty() ? "Loading…" : "This message couldn't be loaded: " + load_error_;
+        right_->addChild(body(text, message_ ? message_->links : std::vector<Link>{}));
+    }
+
+    // In a text area, which wraps it and lets it be selected and copied. What's typed there is
+    // put back as it was. Where the caret is on a link, a line below says where that goes.
+    std::shared_ptr<Widget> body(const std::string& text, const std::vector<Link>& links) {
+        auto area = std::make_shared<MultilineTextInputWidget>(text);
+        area->setFontSize(13.0f);
+        area->setPadding(12.0f);
+        area->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
+        area->setAccessibilityLabel("Message");
+        area->setOnChanged([text, shown = std::weak_ptr(area)](const std::string& now) {
+            if (auto w = shown.lock(); w && now != text) w->setText(text);
+        });
+        if (!links.empty()) {
+            // The links' pieces of each line, in the colour of a link. (The state is the line.)
+            auto lines = std::make_shared<std::map<uint32_t, std::vector<TextSpan>>>();
+            uint32_t line = 0;
+            size_t start = 0, l = 0;
+            for (size_t at = 0; at <= text.size() && l < links.size(); ++at) {
+                if (at < text.size() && text[at] != '\n') continue;
+                for (size_t k = l; k < links.size() && links[k].begin < at; ++k) {
+                    const size_t b = std::max(links[k].begin, start), e = std::min(links[k].end, at);
+                    if (b < e) (*lines)[line].push_back({static_cast<uint32_t>(b - start), static_cast<uint32_t>(e - start), TextStyle::Keyword});
+                }
+                while (l < links.size() && links[l].end <= at) ++l;
+                start = at + 1;
+                ++line;
+            }
+            area->setHighlighter([lines](uint32_t state, std::string_view, std::vector<TextSpan>& out) {
+                if (const auto it = lines->find(state); it != lines->end()) out = it->second;
+                return state + 1;
+            });
+        }
+        link_ = row({});
+        link_->setPadding(8.0f);
+        link_->setFixedSize(0.0f, 40.0f);
+        area->setOnCaret([this, links](MultilineTextInputWidget::Caret c) {
+            std::string url;
+            for (const Link& k : links) if (c.cursor >= k.begin && c.cursor <= k.end) url = k.url;
+            if (url == link_shown_ || !link_) return;
+            link_shown_ = url;
+            link_->clearChildren();
+            link_->setBackgroundColor(url.empty() ? kClear : Color{0.13f, 0.13f, 0.15f, 1.0f});
+            if (!url.empty()) {
+                link_->addChild(button(url.starts_with("mailto:") ? "Write" : "Open", kBlue, [this, url] { follow(url); }));
+                link_->addChild(wide(label(url.size() > 110 ? url.substr(0, 109) + "…" : url, 12.0f, {0.55f, 0.75f, 1.0f, 1.0f})));
+            }
+            XApplication::requestFrame();
+        });
+        link_shown_.clear();
+        auto all = wide(column({wide(std::make_shared<ScrollViewWidget>(area))}));
+        if (!links.empty()) all->addChild(link_);
+        return all;
+    }
+
+    void follow(const std::string& url) {
+        if (url.starts_with("mailto:")) return writeTo(url);
+        launch("com.freebsdx.browser", url);
+    }
+    static void launch(const std::string& app, const std::string& what) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        ShellLaunchRequest req{};
+        per::put(req.app_id_, app);
+        std::optional<fbx::xserver::UniqueFd> beside;         // too long for the message: in memory
+        if (what.size() < sizeof(req.file_path_)) std::memcpy(req.file_path_, what.data(), what.size());
+        else beside = fbx::xserver::toShared(what);
+        bus->Call("com.freebsdx.Shell", static_cast<uint32_t>(ShellOpcode::LaunchWithFile), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr, std::move(beside));
+    }
+
+    void openFile(size_t i) {
+        auto* bus = XApplication::getBus();
+        if (!bus || !message_ || i >= message_->files.size()) return;
+        const File& f = message_->files[i];
+        const std::string path = store::putOut(f);
+        if (path.empty()) { Toast::show("The file couldn't be written. Is the disk full?"); return; }
+        MimeQueryRequest q{};
+        q.is_path_ = 1;
+        const std::string end = f.name.size() < sizeof(q.path_) ? f.name : f.name.substr(f.name.size() - (sizeof(q.path_) - 1));
+        std::memcpy(q.path_, end.data(), end.size());
+        bus->Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::QueryHandler), {reinterpret_cast<const uint8_t*>(&q), sizeof(q)}, [path](const XBusMessage& m) {
+            MimeHandlerList h{};
+            std::memcpy(&h, m.payload_, sizeof(h));
+            h.handler_.app_id_[sizeof(h.handler_.app_id_) - 1] = '\0';
+            h.handler_.app_name_[sizeof(h.handler_.app_name_) - 1] = '\0';
+            if (!h.count_) { Toast::show("No app can open this kind of file. Save it instead."); return; }
+            Toast::show(std::string("Opening with ") + h.handler_.app_name_ + "…");
+            launch(h.handler_.app_id_, path);
+        });
+    }
+    void saveFile(size_t i) {
+        auto* bus = XApplication::getBus();
+        if (!bus || !message_ || i >= message_->files.size()) return;
+        XFileDialog::pickToSave(*bus, "Save attachment", message_->files[i].name, [message = message_, i](XFileDialog::Picked p) {
+            if (p.cancelled) return;
+            Toast::show(writeWhole(p.fd.get(), message->files[i].data) ? "Saved " + message->files[i].name : "The file couldn't be written");
+        });
+    }
+
+    // ── Writing ─────────────────────────────────────────────────────────────
+
+    static Draft fresh() {
+        Draft d;
+        d.id = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+        return d;
+    }
+
+    // mailto:someone@example.com?subject=Hello&body=Text
+    void writeTo(const std::string& uri) {
+        const auto plain = [](const std::string& s) {
+            std::string out;
+            for (size_t i = 0; i < s.size(); ++i) {
+                char* end = nullptr;
+                const std::string hex = s.substr(i + 1, 2);
+                const long v = s[i] == '%' && hex.size() == 2 ? std::strtol(hex.c_str(), &end, 16) : 0;
+                if (end && *end == 0) { out += static_cast<char>(v); i += 2; }
+                else out += s[i];
+            }
+            return validUtf8(out);
+        };
+        Draft d = fresh();
+        const std::string rest = uri.substr(7);
+        const auto q = rest.find('?');
+        d.to = plain(rest.substr(0, q));
+        for (size_t at = q; at != std::string::npos;) {
+            const size_t next = rest.find('&', at + 1);
+            const std::string one = rest.substr(at + 1, next == std::string::npos ? next : next - at - 1);
+            at = next;
+            const auto eq = one.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = lowered(one.substr(0, eq)), v = plain(one.substr(eq + 1));
+            if (key == "subject") d.subject = v;              // (and nothing else: no files, no hidden copies)
+            else if (key == "body") d.body = v;
+            else if (key == "cc") d.cc = v;
+            else if (key == "to") d.to += (d.to.empty() ? "" : ", ") + v;
+        }
+        write(std::move(d));
+    }
+
+    void answering(Draft& d) const {
+        d.in_reply_to = reading_.id;
+        d.references = reading_.references + (reading_.references.empty() ? "" : " ") + reading_.id;
+        if (open_uid_) d.answers = folder_.name + "/" + std::to_string(open_uid_);
+    }
+    void reply(bool all) {
+        if (!message_) return;
+        Draft d = fresh();
+        const std::string me = any() ? lowered(account().email) : "";
+        auto to = addresses(reading_.reply_to.empty() ? reading_.from : reading_.reply_to);
+        // One's own message again: to those it went to.
+        if (!to.empty() && lowered(to[0].email) == me) to = addresses(reading_.to);
+        d.to = text(to);
+        if (all) {
+            std::set<std::string> had{me};
+            for (const Address& a : to) had.insert(lowered(a.email));
+            std::vector<Address> cc;
+            for (const std::string& list : {reading_.to, reading_.cc})
+                for (const Address& a : addresses(list)) if (had.insert(lowered(a.email)).second) cc.push_back(a);
+            d.cc = text(cc);
+        }
+        d.subject = lowered(reading_.subject.substr(0, 3)) == "re:" ? reading_.subject : "Re: " + reading_.subject;
+        d.body = "\n\n" + (reading_.date ? "On " + longDate(reading_.date) + ", " : "") + senderOf(reading_) + " wrote:\n";
+        for (size_t at = 0; at <= message_->text.size();) {
+            size_t nl = std::min(message_->text.find('\n', at), message_->text.size());
+            d.body += (message_->text[at] == '>' ? ">" : "> ") + message_->text.substr(at, nl - at) + "\n";
+            at = nl + 1;
+        }
+        answering(d);
+        write(std::move(d));
+    }
+    void forward() {
+        if (!message_) return;
+        Draft d = fresh();
+        d.subject = lowered(reading_.subject.substr(0, 4)) == "fwd:" ? reading_.subject : "Fwd: " + reading_.subject;
+        d.body = "\n\n--- Forwarded message ---\nFrom: " + reading_.from + (reading_.date ? "\nDate: " + longDate(reading_.date) : "") + "\nSubject: " + reading_.subject + "\nTo: " + reading_.to +
+                 (reading_.cc.empty() ? "" : "\nCc: " + reading_.cc) + "\n\n" + message_->text + "\n";
+        d.files = message_->files;
+        write(std::move(d));
+    }
+    void editServerDraft() {
+        if (!message_) return;
+        Draft d = fresh();
+        d.to = reading_.to;
+        d.cc = reading_.cc;
+        d.subject = reading_.subject;
+        d.body = message_->text;
+        d.files = message_->files;
+        d.in_reply_to = message_->headers.get("In-Reply-To");
+        d.references = reading_.references;
+        d.server_uid = open_uid_;
+        write(std::move(d));
+    }
+
+    void write(Draft d) {
+        keepDraft();
+        draft_ = std::make_unique<Draft>(std::move(d));
+        draft_changed_ = !draft_->files.empty();
+        files_changed_ = draft_changed_;
+        sending_ = false;
+        showRight();
+        if (folder_.is == Folder::Is::Drafts) showList();
+    }
+
+    // What's written goes to the drafts and the form closes; nothing to do if none is open.
+    void keepDraft() {
+        if (!draft_) return;
+        saveDraft();
+        draft_.reset();
+        showRight();
+        if (folder_.is == Folder::Is::Drafts) showList();
+    }
+    void saveDraft() {
+        if (!draft_ || !draft_changed_ || !any()) return;
+        draft_changed_ = false;
+        if (draft_->empty()) return store::remove(account(), draft_->id);
+        draft_->changed = std::time(nullptr);
+        const bool ok = store::save(account(), *draft_, files_changed_);
+        if (ok) files_changed_ = false;
+        if (draft_said_) {
+            draft_said_->setColor(ok ? kDim : kWrong);
+            draft_said_->setText(ok ? "Draft saved  " + clockText(draft_->changed) : "The draft couldn't be saved. Is the disk full?");
+        }
+    }
+    void changed() {
+        draft_changed_ = true;
+        save_at_ = Clock::now() + std::chrono::milliseconds(800);
+    }
+
+    void attach(const std::string& name, std::string data) {
+        if (!draft_ || sending_) return;
+        size_t all = data.size();
+        for (const File& f : draft_->files) all += f.data.size();
+        if (all > kMostFiles) { Toast::show("Mail servers take no more than 25 MB in a message", 5000); return; }
+        draft_->files.push_back({name, typeOf(name), std::move(data)});
+        files_changed_ = true;
+        changed();
+        showFiles();
+    }
+
+    void showFiles() {
+        files_col_->clearChildren();
+        for (size_t i = 0; i < draft_->files.size(); ++i) {
+            auto away = button(" ✕ ", kGrey, [this, i] {
+                if (sending_ || !draft_ || i >= draft_->files.size()) return;
+                draft_->files.erase(draft_->files.begin() + static_cast<std::ptrdiff_t>(i));
+                files_changed_ = true;
+                changed();
+                showFiles();
+            });
+            away->setAccessibilityLabel("Remove " + draft_->files[i].name);
+            files_col_->addChild(row({away, label(per::cut(draft_->files[i].name, 60) + "  (" + sizeText(draft_->files[i].data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})}));
+        }
+    }
+
+    void showForm() {
+        auto form = wide(column({}, 8.0f));
+        form->setPadding(20.0f);
+        auto heading = label("New Message", 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+        heading->setFontWeight(600);
+        draft_said_ = label("", 11.0f, kDim);
+        form->addChild(row({heading, button("Send ➤", kBlue, [this] { send(); }), button("Discard", kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
+
+        const auto field = [&](const char* name, std::string Draft::*which, bool people) {
+            auto in = std::make_shared<TextInputWidget>((*draft_).*which);
+            in->setFontSize(13.0f);
+            in->setFixedSize(0.0f, 28.0f);
+            in->setPadding(6.0f);
+            in->setBorderRadius(6.0f);
+            in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+            in->setAccessibilityLabel(name);
+            auto l = label(name, 12.0f, kDim);
+            l->setFixedSize(56.0f, 20.0f);
+            form->addChild(row({l, wide(in)}));
+            auto hints = row({}, 6.0f);
+            if (people) form->addChild(hints);
+            in->setOnChanged([this, which, people, hints, weak = std::weak_ptr(in)](const std::string& v) {
+                if (!draft_) return;
+                (*draft_).*which = v;
+                changed();
+                if (people) suggest(v, hints, weak.lock());
+            });
+            return in;
+        };
+        auto to = field("To", &Draft::to, true);
+        field("Cc", &Draft::cc, true);
+        field("Subject", &Draft::subject, false);
+
+        form->addChild(row({button("Attach…", kGrey, [this] {
+            auto* bus = XApplication::getBus();
+            if (!bus) return;
+            // The sandbox opens no paths: the user picks, and it's read at once.
+            XFileDialog::pickToOpen(*bus, "Attach File", "", [this](XFileDialog::Picked p) {
+                if (p.cancelled) return;
+                std::string data;
+                if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show("That file couldn't be attached" + (p.error.empty() ? std::string(": it may be over 25 MB") : ": " + p.error), 5000); return; }
+                attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
+            });
+        })}));
+        files_col_ = column({}, 4.0f);
+        form->addChild(files_col_);
+        showFiles();
+
+        auto text = std::make_shared<MultilineTextInputWidget>(draft_->body);
+        text->setPlaceholder("Write your message…");
+        text->setFontSize(13.0f);
+        text->setPadding(12.0f);
+        text->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
+        text->setAccessibilityLabel("Message");
+        text->setOnChanged([this](const std::string& v) {
+            if (!draft_) return;
+            start_.reset();
+            draft_->body = v;
+            changed();
+        });
+        (draft_->to.empty() ? to->setAutofocus(true) : text->setAutofocus(true));
+        // An answer goes above what it answers.
+        start_.reset();
+        if (draft_->body.starts_with("\n\n")) {
+            start_ = text;
+            text->setOnCaret([this](MultilineTextInputWidget::Caret c) { if (c.cursor == 0) start_.reset(); });
+        }
+        auto scroll = wide(std::make_shared<ScrollViewWidget>(text));
+        form->addChild(scroll);
+        right_->addChild(form);
+    }
+
+    // People in Contacts whose name or address has what's being typed after the last comma.
+    void suggest(const std::string& typed, const std::shared_ptr<FlexRow>& hints, const std::shared_ptr<TextInputWidget>& in) {
+        const auto comma = typed.rfind(',');
+        const std::string last = trimmed(comma == std::string::npos ? typed : typed.substr(comma + 1));
+        hints->clearChildren();
+        const uint64_t asked = ++suggest_;
+        auto* bus = XApplication::getBus();
+        if (!bus || !in || last.size() < 2 || last.ends_with('>')) return;
+        const std::string before = comma == std::string::npos ? "" : typed.substr(0, comma + 1) + " ";
+        for (uint32_t page = 0; page < 4; ++page) {
+            ContactsSearchRequest q{};
+            q.page_ = page;
+            per::put(q.query_, last);
+            bus->Call("com.freebsdx.Contacts", static_cast<uint32_t>(ContactsOpcode::Search), {reinterpret_cast<const uint8_t*>(&q), sizeof(q)},
+                      [this, asked, hints, in, before](const XBusMessage& m) {
+                ContactsListPage p{};
+                std::memcpy(&p, m.payload_, sizeof(p));
+                const ContactEntry& e = p.entry_;
+                const auto str = [](const auto& field) { return std::string(field, ::strnlen(field, sizeof(field))); };
+                if (asked != suggest_ || !p.valid_ || !e.email_[0]) return;
+                const Address a{trimmed(str(e.first_name_) + " " + str(e.last_name_)), str(e.email_)};
+                hints->addChild(button(per::cut(a.shown(), 24), kGrey, [hints, in, whole = before + a.text() + ", "] {
+                    in->setText(whole);
+                    if (in->onChange()) in->onChange()(whole);
+                    hints->clearChildren();
+                    XApplication::focusWidget(in);
+                }));
+            });
+        }
+    }
+
+    void discard() {
+        if (!draft_ || sending_) return;
+        const auto away = [this] {
+            if (!draft_) return;
+            store::remove(account(), draft_->id);
+            draft_.reset();
+            showRight();
+            showList();
+        };
+        if (draft_->empty() || !any()) { draft_.reset(); showRight(); return; }
+        Dialog::confirm("Discard this message?", "What you've written will be gone.", "Discard", away);
+    }
+
+    void send() {
+        if (!draft_ || sending_) return;
+        const auto wrong = [this](const std::string& s) {
+            draft_said_->setColor(kWrong);
+            draft_said_->setText(s);
+        };
+        if (!any()) return wrong("Add an account first.");
+        Outgoing m;
+        for (const auto& [typed, list] : std::initializer_list<std::pair<const std::string*, std::vector<Address>*>>{{&draft_->to, &m.to}, {&draft_->cc, &m.cc}}) {
+            *list = addresses(*typed);
+            // Whatever isn't an address would silently not get it.
+            size_t pieces = 0;
+            bool quoted = false, some = false;
+            for (const char c : *typed + ",") {
+                if (c == '"') quoted = !quoted;
+                if (!quoted && (c == ',' || c == ';')) { pieces += some; some = false; }
+                else if (c != ' ') some = true;
+            }
+            for (const Address& a : *list) if (!plausible(a)) return wrong("“" + a.email + "” isn't an email address.");
+            if (pieces != list->size()) return wrong("There's something in “" + std::string(typed == &draft_->to ? "To" : "Cc") + "” that isn't an email address.");
+        }
+        if (m.to.empty()) return wrong("Who is it for? Fill in “To”.");
+        const Account a = account();
+        m.from = {a.display_name, a.email};
+        m.subject = draft_->subject;
+        m.body = draft_->body;
+        m.in_reply_to = draft_->in_reply_to;
+        m.references = draft_->references;
+        m.files = draft_->files;
+        saveDraft();
+        sending_ = true;
+        draft_said_->setColor({0.5f, 0.85f, 0.5f, 1.0f});
+        draft_said_->setText("Sending…");
+        std::vector<Address> all = m.to;
+        all.insert(all.end(), m.cc.begin(), m.cc.end());
+        std::thread([this, a, all, m = std::move(m), d = *draft_]() {
+            const std::string message = mail::write(m, std::time(nullptr), newId(a.email));
+            const std::string error = mail::send(a, all, message);
+            XApplication::post([this, a, d, message, error] { sent(a, d, message, error); });
+        }).detach();
+    }
+
+    void sent(const Account& a, const Draft& d, const std::string& message, const std::string& error) {
+        const bool here = draft_ && draft_->id == d.id;
+        if (!error.empty()) {
+            // (Its draft was saved before.)
+            if (here) {
+                sending_ = false;
+                draft_said_->setColor(kWrong);
+                draft_said_->setText("Not sent: " + error);
+            } else Toast::show("“" + per::cut(d.subject, 40) + "” wasn't sent: " + error + ". It's in Drafts.", 8000);
+            return;
+        }
+        store::remove(a, d.id);
+        if (here) {
+            draft_.reset();
+            sending_ = false;
+            showRight();
+        }
+        if (folder_.is == Folder::Is::Drafts) showList();
+        Toast::show("Sent");
+        size_t i = 0;
+        while (i < accounts_.size() && accounts_[i].id != a.id) ++i;
+        if (i == accounts_.size()) return;
+        // A copy in Sent (Gmail puts one there itself), and a mark on what it answers.
+        const bool keeps = lowered(a.smtp_host).ends_with("gmail.com");
+        sessions_[i]->run([this, message, d, keeps](Imap* imap, const std::string& why) {
+            std::string error = why;
+            if (imap) {
+                std::vector<Folder> folders;
+                std::string to, drafts, trash;
+                if (imap->folders(folders))
+                    for (const Folder& f : folders) {
+                        if (f.is == Folder::Is::Sent) to = f.name;
+                        if (f.is == Folder::Is::Drafts) drafts = f.name;
+                        if (f.is == Folder::Is::Trash) trash = f.name;
+                    }
+                if (to.empty()) { to = "Sent"; if (!keeps) (void)imap->create(to); }
+                if (!keeps && !imap->append(to, message, "\\Seen")) error = imap->error();
+                uint32_t validity = 0;
+                if (const auto slash = d.answers.rfind('/'); slash != std::string::npos && imap->select(d.answers.substr(0, slash), validity))
+                    (void)imap->mark({static_cast<uint32_t>(std::strtoul(d.answers.c_str() + slash + 1, nullptr, 10))}, "\\Answered", true);
+                if (d.server_uid && !drafts.empty() && !trash.empty() && imap->select(drafts, validity)) (void)imap->move({d.server_uid}, trash);
+            }
+            XApplication::post([this, error] {
+                if (!error.empty()) Toast::show("It was sent, but no copy could be put in Sent: " + error, 8000);
+                if (!draft_) sync();
+            });
+        });
+    }
+
+    // ── Each frame ──────────────────────────────────────────────────────────
+
+    void frame() {
+        if (const auto text = start_.lock()) text->select(0, 0);      // (nothing until it's on screen)
+        if (draft_ && draft_changed_ && Clock::now() >= save_at_) saveDraft();
+        if (list_->onScreen() && list_->below() < 600.0f) more();
+        if (Clock::now() >= look_at_) look();
+    }
+
+    std::vector<Account> accounts_;
+    std::vector<std::unique_ptr<Session>> sessions_;          // one for each
+    int account_ = -1;
+    std::vector<Folder> folders_;
+    Folder folder_;
+    std::string query_;
+    uint64_t view_ = 0;                    // another folder or search: late answers are for the one before
+    std::vector<uint32_t> uids_;           // all of the folder's (or found), oldest first
+    bool uids_known_ = false, more_busy_ = false;
+    Kept kept_;                            // those in the list
+    std::set<uint32_t> read_, gone_;       // done here, and maybe not yet there
+    std::vector<Draft> drafts_;
+    int busy_ = 0;
+    std::string error_, load_error_, link_shown_;
+    std::map<std::string, uint32_t> looked_;                  // account → the newest there was
+    Clock::time_point look_at_ = Clock::time_point::max(), save_at_{};
+
+    uint32_t open_uid_ = 0;
+    Mail reading_;
+    std::shared_ptr<Message> message_;     // null while it's loading
+
+    std::unique_ptr<Draft> draft_;         // being written
+    bool draft_changed_ = false, files_changed_ = false, sending_ = false;
+    uint64_t suggest_ = 0;
+
+    std::shared_ptr<FlexColumn> accounts_col_, folders_col_, list_col_, right_, files_col_;
+    std::shared_ptr<FlexRow> title_row_, link_;
+    std::shared_ptr<TextWidget> title_, status_, draft_said_;
+    std::shared_ptr<TextInputWidget> search_;
+    std::weak_ptr<MultilineTextInputWidget> start_;
+    std::shared_ptr<ScrollViewWidget> list_;
+};
+
+}  // namespace
 
 int main(int argc, char** argv) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
+    ::tzset();
+    store::open();
+    loadCertificates();
+    loadEncodings();
 
-    openStore();
-    loadCaCerts();
-    loadAccounts();
-    if (!g_accounts.empty()) g_active_account = 0;
-
-    // ── State shared by lambdas ───────────────────────────────────────────────
-    auto compose_to      = std::make_shared<std::string>("");
-    auto compose_cc      = std::make_shared<std::string>("");
-    auto compose_subject = std::make_shared<std::string>("");
-    auto compose_body    = std::make_shared<std::string>("");
-    auto compose_attachments = std::make_shared<std::vector<Attachment>>();
-    auto compose_mode    = std::make_shared<bool>(false);
-    auto status_text     = std::make_shared<std::string>("");
-
-    // ── Left pane ─────────────────────────────────────────────────────────────
-    auto left = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    left->setFixedSize(200.0f, 0.0f);
-    left->setGap(0.0f);
-    left->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    left->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 1.0f});
-
-    // Account header
-    auto acct_label = std::make_shared<TextWidget>(
-        g_active_account >= 0 ? g_accounts[g_active_account].email : "No account",
-        12.0f);
-    acct_label->setColor(Color{0.75f, 0.75f, 0.75f, 1.0f});
-    acct_label->setPadding(10.0f);
-
-    // Compose button at top of left pane
-    auto compose_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("✏  Compose", 13.0f),
-        []() { if (g_open_compose) g_open_compose(""); });
-    compose_btn->setFixedSize(180.0f, 34.0f);
-    compose_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
-
-    auto compose_wrap = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{compose_btn});
-    compose_wrap->setPadding(10.0f);
-
-    // Folder list (rebuilt by g_rebuild_folder_list)
-    auto folder_col = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
-    folder_col->setFlexGrow(1.0f);
-    folder_col->setGap(2.0f);
-    folder_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    folder_col->setPadding(8.0f);
-
-    // Bottom buttons: Sync + Add Account
-    auto sync_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("⟳  Sync", 12.0f),
-        []() {
-            if (g_syncing) return;
-            if (g_active_account < 0 || g_active_account >= (int)g_accounts.size()) {
-                g_sync_error = "add an account first";
-                if (g_rebuild_msg_list) g_rebuild_msg_list();
-                return;
-            }
-            g_syncing = true;
-            const MailAccount acct = g_accounts[g_active_account];
-            const std::string folder = g_active_folder;
-            std::thread([acct, folder]() {
-                syncFolder(acct, folder, [](std::vector<MailMessage> msgs, std::string err) {
-                    XApplication::post([msgs = std::move(msgs), err = std::move(err)]() mutable {
-                        finishSync(std::move(msgs), std::move(err));
-                    });
-                });
-            }).detach();
-        });
-    sync_btn->setFixedSize(180.0f, 30.0f);
-    sync_btn->setBackgroundColor(Color{0.18f, 0.22f, 0.28f, 1.0f});
-
-    auto add_acct_btn = std::make_shared<ButtonWidget>(
-        std::make_shared<TextWidget>("+ Add Account", 12.0f),
-        []() {
-            // Triggers right pane to show add-account form
-            if (g_rebuild_right_pane) {
-                g_selected_msg = -2; // sentinel for "show add account form"
-                g_rebuild_right_pane();
-            }
-        });
-    add_acct_btn->setFixedSize(180.0f, 30.0f);
-    add_acct_btn->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
-
-    auto bottom_row = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{
-        sync_btn,
-        std::make_shared<Spacer>(0, 4),
-        add_acct_btn,
-    });
-    bottom_row->setGap(0.0f);
-    bottom_row->setPadding(10.0f);
-
-    left->addChild(acct_label);
-    left->addChild(compose_wrap);
-    left->addChild(folder_col);
-    left->addChild(bottom_row);
-
-    // ── Middle pane ───────────────────────────────────────────────────────────
-    auto mid = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    mid->setFixedSize(310.0f, 0.0f);
-    mid->setGap(0.0f);
-    mid->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    mid->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-
-    // Folder name header
-    auto folder_header = std::make_shared<TextWidget>(g_active_folder, 15.0f);
-    folder_header->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-    folder_header->setPadding(12.0f);
-    folder_header->setFontWeight(600);   // SemiBold
-    mid->addChild(folder_header);
-
-    // Message list scroll (ScrollViewWidget takes its content in the ctor; the
-    // column is captured below to rebuild rows on folder/mailbox changes).
-    auto msg_list_col = std::make_shared<FlexColumn>(
-        std::vector<std::shared_ptr<Widget>>{});
-    msg_list_col->setGap(1.0f);
-    msg_list_col->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    auto msg_scroll = std::make_shared<ScrollViewWidget>(msg_list_col);
-    msg_scroll->setFlexGrow(1.0f);
-    mid->addChild(msg_scroll);
-
-    // Status bar at bottom of middle pane
-    auto status_lbl = std::make_shared<TextWidget>("", 10.0f);
-    status_lbl->setColor(Color{0.5f, 0.5f, 0.5f, 1.0f});
-    status_lbl->setPadding(6.0f);
-    mid->addChild(status_lbl);
-
-    // ── Right pane ────────────────────────────────────────────────────────────
-    auto right = std::make_shared<FlexColumn>(std::vector<std::shared_ptr<Widget>>{});
-    right->setFlexGrow(1.0f);
-    right->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    right->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
-
-    // ── Root ─────────────────────────────────────────────────────────────────
-    auto root = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{
-        left, mid, right,
-    });
-    root->setGap(0.0f);
-    root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
-    root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
-
-    // ════════════════════════════════════════════════════════════════════════
-    // Rebuild: right pane — message viewer, compose form, or add-account form
-    // ════════════════════════════════════════════════════════════════════════
-    g_rebuild_right_pane = [=]() mutable {
-        right->clearChildren();
-
-        // ── Add Account form ────────────────────────────────────────────────
-        if (g_selected_msg == -2) {
-            auto form = buildAddAccountForm(right,
-                [=](MailAccount a) {
-                    g_accounts.push_back(std::move(a));
-                    g_active_account = static_cast<int>(g_accounts.size()) - 1;
-                    const bool saved = saveAccounts();
-                    ensureDirs(g_accounts[g_active_account]);
-                    acct_label->setText(g_accounts[g_active_account].email +
-                                        (saved ? "" : " (not saved)"));
-                    g_selected_msg = -1;
-                    if (g_rebuild_folder_list) g_rebuild_folder_list();
-                    if (g_rebuild_right_pane)  g_rebuild_right_pane();
-                },
-                [=]() {
-                    g_selected_msg = -1;
-                    if (g_rebuild_right_pane) g_rebuild_right_pane();
-                });
-            right->addChild(form);
-            return;
-        }
-
-        // ── Compose form ────────────────────────────────────────────────────
-        if (*compose_mode) {
-            auto form = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-            form->setPadding(20.0f);
-            form->setGap(8.0f);
-            form->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-            form->setFlexGrow(1.0f);
-
-            // Header bar
-            auto hdr = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            hdr->setGap(10.0f);
-            hdr->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            hdr->setFixedSize(0.0f, 40.0f);
-
-            auto hdr_label = std::make_shared<TextWidget>("New Message", 15.0f);
-            hdr_label->setColor(Color{0.9f, 0.9f, 0.9f, 1.0f});
-            hdr_label->setFontWeight(600);   // SemiBold
-
-            auto discard_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("Discard", 12.0f),
-                [=]() {
-                    *compose_mode = false;
-                    *compose_to = *compose_cc = *compose_subject = *compose_body = "";
-                    compose_attachments->clear();
-                    g_selected_msg = -1;
-                    if (g_rebuild_right_pane) g_rebuild_right_pane();
-                });
-            discard_btn->setFixedSize(70.0f, 28.0f);
-            discard_btn->setBackgroundColor(Color{0.30f, 0.12f, 0.12f, 1.0f});
-
-            // Send button
-            auto send_status = std::make_shared<TextWidget>("", 11.0f);
-            send_status->setColor(Color{0.5f, 0.85f, 0.5f, 1.0f});
-
-            auto send_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("Send ➤", 13.0f),
-                [=]() {
-                    if (g_active_account < 0 ||
-                        g_active_account >= (int)g_accounts.size()) return;
-                    const MailAccount acct = g_accounts[g_active_account];
-                    std::string to      = *compose_to;
-                    std::string cc      = *compose_cc;
-                    std::string subject = *compose_subject;
-                    std::string body    = *compose_body;
-                    std::vector<Attachment> atts = *compose_attachments;
-                    send_status->setText("Sending…");
-                    std::thread([=]() {
-                        std::string err;
-                        bool ok = sendSmtp(acct, to, cc, subject, body, atts, err);
-                        XApplication::post([send_status, ok, err] {
-                            send_status->setText(ok ? "Sent!" : ("Error: " + err));
-                        });
-                        if (ok) {
-                            // Cache in Sent folder
-                            MailMessage sent;
-                            sent.uid     = static_cast<uint32_t>(std::time(nullptr));
-                            sent.from    = acct.email;
-                            sent.to      = to;
-                            sent.cc      = cc;
-                            sent.subject = subject;
-                            sent.body    = body;
-                            sent.read    = true;
-                            cacheMessage(acct, "Sent", sent);
-                        }
-                    }).detach();
-                });
-            send_btn->setFixedSize(90.0f, 30.0f);
-            send_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
-
-            hdr->addChild(hdr_label);
-            hdr->addChild(std::make_shared<Spacer>(0, 0)); // flex spacer omitted; use setFlexGrow
-            hdr->addChild(discard_btn);
-            hdr->addChild(send_btn);
-            hdr->addChild(send_status);
-            form->addChild(hdr);
-
-            // To / CC / Subject fields
-            auto mk_field = [&](const char* lbl, std::shared_ptr<std::string> state,
-                                 const char* placeholder) {
-                auto row = std::make_shared<FlexRow>(
-                    std::vector<std::shared_ptr<Widget>>{});
-                row->setGap(8.0f);
-                row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-                auto l = std::make_shared<TextWidget>(lbl, 12.0f);
-                l->setColor(Color{0.55f, 0.55f, 0.55f, 1.0f});
-                l->setFixedSize(50.0f, 20.0f);
-                auto inp = std::make_shared<TextInputWidget>();
-                inp->setPlaceholder(placeholder);
-                inp->setFontSize(13.0f);
-                inp->setText(*state);
-                inp->setFlexGrow(1.0f);
-                inp->setFixedSize(0.0f, 30.0f);
-                inp->setOnChanged([state](const std::string& v){ *state = v; });
-                row->addChild(l);
-                row->addChild(inp);
-                form->addChild(row);
-            };
-            mk_field("To:",      compose_to,      "recipient@example.com");
-            mk_field("CC:",      compose_cc,      "cc@example.com");
-            mk_field("Subject:", compose_subject, "Subject");
-
-            // Attachments row
-            auto att_row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            att_row->setGap(8.0f);
-            att_row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            auto att_lbl = std::make_shared<TextWidget>("📎", 14.0f);
-            att_lbl->setFixedSize(50.0f, 20.0f);
-            auto att_list_lbl = std::make_shared<TextWidget>(
-                compose_attachments->empty() ? "No attachments" :
-                    std::to_string(compose_attachments->size()) + " file(s)",
-                11.0f);
-            att_list_lbl->setColor(Color{0.6f, 0.6f, 0.6f, 1.0f});
-            auto att_btn = std::make_shared<ButtonWidget>(
-                std::make_shared<TextWidget>("Attach…", 11.0f),
-                [=, att_list_lbl=att_list_lbl]() {
-                    if (!g_xbus) return;
-                    // The sandbox opens no paths: the user picks, and it's read at once.
-                    XFileDialog::pickToOpen(*g_xbus, "Attach File", "", [=](XFileDialog::Picked p) {
-                        if (p.cancelled) return;
-                        std::string data;
-                        if (!p.fd || !readAllFd(p.fd.get(), data, kMaxAttachment)) {
-                            att_list_lbl->setText("Couldn't attach that file" +
-                                                  (p.error.empty() ? std::string{} : ": " + p.error));
-                            return;
-                        }
-                        compose_attachments->push_back({fs::path(p.path).filename().string(), std::move(data)});
-                        att_list_lbl->setText(std::to_string(compose_attachments->size()) + " file(s)");
-                    });
-                });
-            att_btn->setFixedSize(70.0f, 26.0f);
-            att_row->addChild(att_lbl);
-            att_row->addChild(att_list_lbl);
-            att_row->addChild(att_btn);
-            form->addChild(att_row);
-
-            // Body text area — multi-line (Return inserts a newline; Ctrl+Return
-            // isn't used here since the toolbar has an explicit Send button).
-            auto body_inp = std::make_shared<MultilineTextInputWidget>();
-            body_inp->setPlaceholder("Write your message…");
-            body_inp->setFontSize(13.0f);
-            body_inp->setText(*compose_body);
-            body_inp->setPadding(12.0f);
-            body_inp->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
-            body_inp->setOnChanged([compose_body](const std::string& v){
-                *compose_body = v;
-            });
-            auto body_scroll = std::make_shared<ScrollViewWidget>(body_inp);
-            body_scroll->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
-            body_scroll->setFlexGrow(1.0f);
-            form->addChild(body_scroll);
-
-            right->addChild(form);
-            return;
-        }
-
-        // ── Empty state ─────────────────────────────────────────────────────
-        if (g_selected_msg < 0 || g_selected_msg >= (int)g_messages.size()) {
-            auto lbl = std::make_shared<TextWidget>(
-                g_accounts.empty() ? "Add an account to get started"
-                                   : "Select a message",
-                14.0f);
-            lbl->setColor(Color{0.40f, 0.40f, 0.40f, 1.0f});
-            lbl->setPadding(40.0f);
-            right->addChild(lbl);
-            return;
-        }
-
-        // ── Message viewer ──────────────────────────────────────────────────
-        const MailMessage& msg = g_messages[g_selected_msg];
-
-        // Header bar
-        auto viewer_hdr = std::make_shared<FlexColumn>(
-            std::vector<std::shared_ptr<Widget>>{});
-        viewer_hdr->setPadding(16.0f);
-        viewer_hdr->setGap(4.0f);
-        viewer_hdr->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
-
-        auto subj_w = std::make_shared<TextWidget>(
-            msg.subject.empty() ? "(no subject)" : msg.subject, 16.0f);
-        subj_w->setColor(Color{1.0f, 1.0f, 1.0f, 1.0f});
-        subj_w->setFontWeight(600);   // SemiBold
-        viewer_hdr->addChild(subj_w);
-
-        auto from_w = std::make_shared<TextWidget>("From: " + msg.from, 12.0f);
-        from_w->setColor(Color{0.70f, 0.70f, 0.70f, 1.0f});
-        viewer_hdr->addChild(from_w);
-
-        if (!msg.to.empty()) {
-            auto to_w = std::make_shared<TextWidget>("To: " + msg.to, 12.0f);
-            to_w->setColor(Color{0.60f, 0.60f, 0.60f, 1.0f});
-            viewer_hdr->addChild(to_w);
-        }
-        if (!msg.cc.empty()) {
-            auto cc_w = std::make_shared<TextWidget>("CC: " + msg.cc, 12.0f);
-            cc_w->setColor(Color{0.60f, 0.60f, 0.60f, 1.0f});
-            viewer_hdr->addChild(cc_w);
-        }
-        if (!msg.date_str.empty()) {
-            auto date_w = std::make_shared<TextWidget>(msg.date_str, 11.0f);
-            date_w->setColor(Color{0.50f, 0.50f, 0.50f, 1.0f});
-            viewer_hdr->addChild(date_w);
-        }
-
-        // Action buttons (Reply, Forward, Delete)
-        auto action_row = std::make_shared<FlexRow>(
-            std::vector<std::shared_ptr<Widget>>{});
-        action_row->setGap(8.0f);
-        action_row->setPadding(8.0f);
-
-        auto reply_btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>("↩ Reply", 12.0f),
-            [=]() {
-                if (g_selected_msg < 0 || g_selected_msg >= (int)g_messages.size()) return;
-                const auto& m = g_messages[g_selected_msg];
-                *compose_to      = m.from;
-                *compose_subject = "Re: " + m.subject;
-                *compose_body    = "\n\n--- Original Message ---\n" + m.body;
-                *compose_mode    = true;
-                if (g_rebuild_right_pane) g_rebuild_right_pane();
-            });
-        reply_btn->setFixedSize(80.0f, 26.0f);
-
-        auto fwd_btn = std::make_shared<ButtonWidget>(
-            std::make_shared<TextWidget>("→ Forward", 12.0f),
-            [=]() {
-                if (g_selected_msg < 0 || g_selected_msg >= (int)g_messages.size()) return;
-                const auto& m = g_messages[g_selected_msg];
-                *compose_subject = "Fwd: " + m.subject;
-                *compose_body    = "\n\n--- Forwarded Message ---\nFrom: " +
-                                   m.from + "\nSubject: " + m.subject +
-                                   "\n\n" + m.body;
-                *compose_mode    = true;
-                if (g_rebuild_right_pane) g_rebuild_right_pane();
-            });
-        fwd_btn->setFixedSize(88.0f, 26.0f);
-
-        action_row->addChild(reply_btn);
-        action_row->addChild(fwd_btn);
-
-        std::string body_text = msg.body;
-        if (body_text.empty()) {
-            // If body not yet loaded, fetch in background
-            body_text = "Loading…";
-            if (g_active_account >= 0 && g_active_account < (int)g_accounts.size()) {
-                const MailAccount acct = g_accounts[g_active_account];
-                uint32_t uid = msg.uid;
-                int sel = g_selected_msg;
-                std::thread([acct, uid, sel]() {
-                    std::string body;
-                    const bool got = fetchBody(acct, g_active_folder, uid, body);
-                    XApplication::post([acct, uid, sel, got, body = std::move(body)] {
-                        {
-                            std::lock_guard<std::mutex> lock(g_msg_mutex);
-                            if (sel >= 0 && sel < (int)g_messages.size() && g_messages[sel].uid == uid) {
-                                g_messages[sel].body = body.empty() ? "(This message has no text.)" : body;
-                                if (got) cacheMessage(acct, g_active_folder, g_messages[sel]);
-                            }
-                        }
-                        if (g_rebuild_right_pane) g_rebuild_right_pane();
-                    });
-                }).detach();
-            }
-        }
-
-        // Shown in a text area, which wraps it to the window and lets it be selected
-        // and copied. What's typed there is put back as it was.
-        std::erase(body_text, '\r');
-        auto body_w = std::make_shared<MultilineTextInputWidget>(body_text);
-        body_w->setFontSize(13.0f);
-        body_w->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
-        body_w->setOnChanged([body_text, shown = std::weak_ptr<MultilineTextInputWidget>(body_w)](const std::string&) {
-            if (auto w = shown.lock()) w->setText(body_text);
-        });
-        auto body_scroll = std::make_shared<ScrollViewWidget>(body_w);
-        body_scroll->setFlexGrow(1.0f);
-
-        right->addChild(viewer_hdr);
-        right->addChild(action_row);
-        right->addChild(body_scroll);
-    };
-
-    // ════════════════════════════════════════════════════════════════════════
-    // Rebuild: message list (middle pane)
-    // ════════════════════════════════════════════════════════════════════════
-    g_rebuild_msg_list = [=]() mutable {
-        msg_list_col->clearChildren();
-
-        std::lock_guard<std::mutex> lock(g_msg_mutex);
-        status_lbl->setText(g_sync_error.empty()
-            ? std::to_string(g_messages.size()) + " messages" + (g_syncing ? "  ⟳" : "")
-            : "Sync failed: " + g_sync_error);
-        if (g_messages.empty()) {
-            auto lbl = std::make_shared<TextWidget>(
-                g_syncing ? "Syncing…" : "No messages", 12.0f);
-            lbl->setColor(Color{0.45f, 0.45f, 0.45f, 1.0f});
-            lbl->setPadding(14.0f);
-            msg_list_col->addChild(lbl);
-            return;
-        }
-
-        for (int i = 0; i < (int)g_messages.size(); ++i) {
-            const auto& m = g_messages[i];
-            auto row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            row->setFixedSize(0.0f, 60.0f);
-            row->setPadding(10.0f);
-            row->setGap(8.0f);
-            row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-
-            bool selected = (i == g_selected_msg);
-            if (selected)
-                row->setBackgroundColor(Color{0.16f, 0.28f, 0.50f, 1.0f});
-            else if (!m.read)
-                row->setBackgroundColor(Color{0.14f, 0.14f, 0.18f, 1.0f});
-            else
-                row->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
-
-            // Unread dot
-            auto dot = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-            dot->setFixedSize(6.0f, 6.0f);
-            dot->setBorderRadius(3.0f);
-            if (!m.read)
-                dot->setBackgroundColor(Color{0.3f, 0.6f, 1.0f, 1.0f});
-            else
-                dot->setBackgroundColor(Color{0.0f, 0.0f, 0.0f, 0.0f});
-            row->addChild(dot);
-
-            // Text column
-            auto txt = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-            txt->setFlexGrow(1.0f);
-            txt->setGap(3.0f);
-
-            auto from_w = std::make_shared<TextWidget>(shortFrom(m.from), 13.0f);
-            from_w->setColor(Color{1.0f, 1.0f, 1.0f, m.read ? 0.75f : 1.0f});
-            from_w->setFontWeight(m.read ? 400 : 600);   // Regular : SemiBold
-            txt->addChild(from_w);
-
-            auto subj_w2 = std::make_shared<TextWidget>(
-                subjectPreview(m.subject), 11.0f);
-            subj_w2->setColor(Color{0.70f, 0.70f, 0.70f, 1.0f});
-            txt->addChild(subj_w2);
-
-            row->addChild(txt);
-
-            // Date + attachment indicator
-            auto meta = std::make_shared<FlexColumn>(
-                std::vector<std::shared_ptr<Widget>>{});
-            meta->setGap(2.0f);
-            meta->setCrossAxisAlignment(CrossAxisAlignment::End);
-
-            auto date_w2 = std::make_shared<TextWidget>(shortDate(m.date_str), 10.0f);
-            date_w2->setColor(Color{0.50f, 0.50f, 0.50f, 1.0f});
-            meta->addChild(date_w2);
-            if (m.has_attachment) {
-                auto att_w = std::make_shared<TextWidget>("📎", 10.0f);
-                meta->addChild(att_w);
-            }
-            row->addChild(meta);
-
-            int idx = i;
-            auto clickable = std::make_shared<ButtonWidget>(row,
-                [=]() {
-                    g_selected_msg = idx;
-                    {
-                        std::lock_guard<std::mutex> l2(g_msg_mutex);
-                        if (idx < (int)g_messages.size())
-                            g_messages[idx].read = true;
-                    }
-                    if (g_rebuild_right_pane) g_rebuild_right_pane();
-                    if (g_rebuild_msg_list)   g_rebuild_msg_list();
-                });
-            msg_list_col->addChild(clickable);
-        }
-
-    };
-
-    // ════════════════════════════════════════════════════════════════════════
-    // Rebuild: folder list (left pane)
-    // ════════════════════════════════════════════════════════════════════════
-    g_rebuild_folder_list = [=]() mutable {
-        folder_col->clearChildren();
-
-        static const char* kFolders[] = {
-            "INBOX", "Sent", "Drafts", "Trash", nullptr
-        };
-        static const char* kIcons[] = { "📥", "📤", "✏", "🗑", nullptr };
-
-        for (int i = 0; kFolders[i]; ++i) {
-            const char* fname = kFolders[i];
-            const char* icon  = kIcons[i];
-            bool active = (g_active_folder == fname);
-
-            auto row = std::make_shared<FlexRow>(
-                std::vector<std::shared_ptr<Widget>>{});
-            row->setGap(8.0f);
-            row->setFixedSize(0.0f, 32.0f);
-            row->setPadding(6.0f);
-            row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            auto icon_w = std::make_shared<TextWidget>(icon, 13.0f);
-            auto name_w = std::make_shared<TextWidget>(fname, 13.0f);
-            name_w->setColor(active ? Color{1.0f, 1.0f, 1.0f, 1.0f}
-                                    : Color{0.75f, 0.75f, 0.75f, 1.0f});
-            row->addChild(icon_w);
-            row->addChild(name_w);
-            auto rest = std::make_shared<FlexRow>(std::vector<std::shared_ptr<Widget>>{});
-            rest->setFlexGrow(1.0f);   // (its name at the left of the button)
-            row->addChild(rest);
-
-            auto clickable = std::make_shared<ButtonWidget>(row,
-                [=]() {
-                    g_active_folder = fname;
-                    folder_header->setText(fname);
-                    g_selected_msg = -1;
-                    // Load from cache immediately, then sync in background
-                    if (g_active_account >= 0 &&
-                        g_active_account < (int)g_accounts.size()) {
-                        {
-                            std::lock_guard<std::mutex> l(g_msg_mutex);
-                            g_messages = loadCachedMessages(
-                                g_accounts[g_active_account], fname);
-                        }
-                        if (g_rebuild_msg_list)   g_rebuild_msg_list();
-                        if (g_rebuild_right_pane) g_rebuild_right_pane();
-                    }
-                    if (g_rebuild_folder_list) g_rebuild_folder_list();
-                });
-            clickable->setFixedSize(0.0f, 32.0f);
-            clickable->setBorderRadius(6.0f);
-            clickable->setBackgroundColor(active ? Color{0.18f, 0.28f, 0.44f, 1.0f} : Color{0.0f, 0.0f, 0.0f, 0.0f});
-            folder_col->addChild(clickable);
-        }
-    };
-
-    // ── Compose pre-fill helper ───────────────────────────────────────────────
-    g_open_compose = [=](const std::string& mailto_uri) {
-        *compose_mode    = true;
-        *compose_to      = "";
-        *compose_cc      = "";
-        *compose_subject = "";
-        *compose_body    = "";
-        compose_attachments->clear();
-
-        // Parse mailto:user@example.com?subject=Hello&body=Text
-        if (mailto_uri.starts_with("mailto:")) {
-            std::string rest = mailto_uri.substr(7);
-            auto q = rest.find('?');
-            if (q != std::string::npos) {
-                *compose_to = rest.substr(0, q);
-                std::string params = rest.substr(q + 1);
-                std::istringstream ss(params);
-                std::string token;
-                while (std::getline(ss, token, '&')) {
-                    auto eq = token.find('=');
-                    if (eq == std::string::npos) continue;
-                    std::string key = token.substr(0, eq);
-                    std::string val = token.substr(eq + 1);
-                    // URL-decode %XX
-                    std::string decoded;
-                    for (size_t i2 = 0; i2 < val.size(); ++i2) {
-                        if (val[i2] == '%' && i2 + 2 < val.size()) {
-                            int hex = std::stoi(val.substr(i2 + 1, 2), nullptr, 16);
-                            decoded += static_cast<char>(hex);
-                            i2 += 2;
-                        } else if (val[i2] == '+') {
-                            decoded += ' ';
-                        } else {
-                            decoded += val[i2];
-                        }
-                    }
-                    if (key == "subject") *compose_subject = decoded;
-                    else if (key == "body")    *compose_body    = decoded;
-                    else if (key == "cc")      *compose_cc      = decoded;
-                }
-            } else {
-                *compose_to = rest;
-            }
-        }
-        if (g_rebuild_right_pane) g_rebuild_right_pane();
-    };
-
-    // ── Pre-load command-line file ────────────────────────────────────────────
-    std::string preload_path;
     // xshell opens files with "--open <path>"; a bare path works too.
+    std::string open;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--open") { if (i + 1 < argc) preload_path = argv[i + 1]; break; }
-        if (!a.empty() && a[0] != '-') { preload_path = a; break; }
+        if (a == "--open") { if (i + 1 < argc) open = argv[i + 1]; break; }
+        if (!a.empty() && a[0] != '-') { open = a; break; }
     }
-
-    // ── Initial render ────────────────────────────────────────────────────────
-    g_rebuild_folder_list();
-    // Load cached messages for INBOX
-    if (g_active_account >= 0 && g_active_account < (int)g_accounts.size()) {
-        std::lock_guard<std::mutex> l(g_msg_mutex);
-        g_messages = loadCachedMessages(g_accounts[g_active_account], "INBOX");
+    if (!open.empty() && !open.starts_with("mailto:")) {
+        std::ifstream f(open, std::ios::binary);
+        open.assign(std::istreambuf_iterator<char>(f), {});
+        if (open.starts_with("mailto:")) open.clear();
     }
-    g_rebuild_msg_list();
-    g_rebuild_right_pane();
-
-    return XApplication::Run(root, "/tmp/freebsdx.sock", /*sandboxed=*/false,
-                             /*is_shell=*/false,
-        [=](XBusClient& xbus) {
-            g_xbus = &xbus;
-            XApplication::setTitle("Mail");
-
-            // Register MIME handlers
-            auto reg_mime = [&](const char* mime) {
-                MimeSetDefaultRequest req{};
-                std::strncpy(req.mime_type_, mime, sizeof(req.mime_type_) - 1);
-                std::strncpy(req.app_id_, "com.freebsdx.mail",
-                             sizeof(req.app_id_) - 1);
-                xbus.Call("com.freebsdx.MIME",
-                          static_cast<uint32_t>(MimeOpcode::SetDefaultHandler),
-                          {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                          nullptr);
-            };
-            reg_mime("message/rfc822");
-            reg_mime("x-scheme-handler/mailto");
-
-            // A mailto: link opened while this window runs.
-            xbus.OnBroadcast([=](const XBusMessage& bcast) {
-                if (std::strcmp(bcast.service_name_, "com.freebsdx.Shell") != 0 ||
-                    bcast.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
-                ShellLaunchRequest req{};
-                std::memcpy(&req, bcast.payload_, sizeof(req));
-                req.app_id_[sizeof(req.app_id_) - 1]       = '\0';
-                req.file_path_[sizeof(req.file_path_) - 1] = '\0';
-                if (std::strcmp(req.app_id_, "com.freebsdx.mail") != 0) return;
-                const std::string path = req.file_path_;
-                if (path.starts_with("mailto:") && g_open_compose) g_open_compose(path);
-            });
-
-            // Show a message read from a file, at the top of the list.
-            static auto show_eml = [](const std::string& text) {
-                MailMessage m = parseEml(text);
-                m.uid = static_cast<uint32_t>(std::time(nullptr));
-                {
-                    std::lock_guard<std::mutex> l(g_msg_mutex);
-                    g_messages.insert(g_messages.begin(), std::move(m));
-                    g_selected_msg = 0;
-                }
-                if (g_rebuild_msg_list)   g_rebuild_msg_list();
-                if (g_rebuild_right_pane) g_rebuild_right_pane();
-            };
-
-            // A message dragged out of Files comes open. From elsewhere it's a path this
-            // sandbox can't open: ask through the picker. A mailto: link needs no file.
-            XApplication::setOnDrop("text/uri-list",
-                [](float, float, const std::string& data) {
-                    std::string path = data;
-                    if (path.starts_with("file://")) path = path.substr(7);
-                    while (!path.empty() && (path.back() == '\n' ||
-                                             path.back() == '\r' ||
-                                             path.back() == ' '))
-                        path.pop_back();
-                    if (path.starts_with("mailto:")) {
-                        if (g_open_compose) g_open_compose(path);
-                        return;
-                    }
-                    if (!path.ends_with(".eml") || !g_xbus) return;
-                    if (const auto fd = XApplication::takeDroppedFile()) {
-                        std::string text;
-                        if (readAllFd(fd.get(), text)) show_eml(text);
-                        return;
-                    }
-                    XFileDialog::pickToOpen(*g_xbus, "Open Message", fs::path(path).parent_path().string(),
-                        [](XFileDialog::Picked p) {
-                            std::string text;
-                            if (p.fd && readAllFd(p.fd.get(), text)) show_eml(text);
-                        });
-                });
-
-            // From the command line: a mailto: link, or a message file (this
-            // runs before the sandbox starts, so a path still opens).
-            if (preload_path.starts_with("mailto:")) {
-                g_open_compose(preload_path);
-            } else if (preload_path.ends_with(".eml")) {
-                std::ifstream pf(preload_path, std::ios::binary);
-                if (pf) show_eml(std::string(std::istreambuf_iterator<char>(pf), {}));
-            }
-
-            // Auto-sync on startup if we have an account
-            if (g_active_account >= 0 &&
-                g_active_account < (int)g_accounts.size()) {
-                g_syncing = true;
-                const MailAccount acct = g_accounts[g_active_account];
-                const std::string folder = g_active_folder;
-                std::thread([acct, folder]() {
-                syncFolder(acct, folder, [](std::vector<MailMessage> msgs, std::string err) {
-                    XApplication::post([msgs = std::move(msgs), err = std::move(err)]() mutable {
-                        finishSync(std::move(msgs), std::move(err));
-                    });
-                });
-            }).detach();
-            }
-        });
+    static App app;
+    return XApplication::Run(app.build(), "/tmp/freebsdx.sock", /*sandboxed=*/false, /*is_shell=*/false, [open](XBusClient& bus) { app.start(bus, open); });
 }
