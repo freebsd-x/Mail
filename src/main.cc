@@ -1572,8 +1572,8 @@ int main(int argc, char** argv) {
                 if (g_rebuild_right_pane) g_rebuild_right_pane();
             };
 
-            // A dropped file is a path this sandbox can't open: ask through the
-            // picker, starting in its folder. A mailto: link needs no file.
+            // A message dragged out of Files comes open. From elsewhere it's a path this
+            // sandbox can't open: ask through the picker. A mailto: link needs no file.
             XApplication::setOnDrop("text/uri-list",
                 [](float, float, const std::string& data) {
                     std::string path = data;
@@ -1587,6 +1587,11 @@ int main(int argc, char** argv) {
                         return;
                     }
                     if (!path.ends_with(".eml") || !g_xbus) return;
+                    if (const auto fd = XApplication::takeDroppedFile()) {
+                        std::string text;
+                        if (readAllFd(fd.get(), text)) show_eml(text);
+                        return;
+                    }
                     XFileDialog::pickToOpen(*g_xbus, "Open Message", fs::path(path).parent_path().string(),
                         [](XFileDialog::Picked p) {
                             std::string text;
