@@ -909,8 +909,12 @@ int main(int argc, char** argv) {
     auto sync_btn = std::make_shared<ButtonWidget>(
         std::make_shared<TextWidget>("⟳  Sync", 12.0f),
         []() {
-            if (g_syncing || g_active_account < 0 ||
-                g_active_account >= (int)g_accounts.size()) return;
+            if (g_syncing) return;
+            if (g_active_account < 0 || g_active_account >= (int)g_accounts.size()) {
+                g_sync_error = "add an account first";
+                if (g_rebuild_msg_list) g_rebuild_msg_list();
+                return;
+            }
             g_syncing = true;
             const MailAccount acct = g_accounts[g_active_account];
             const std::string folder = g_active_folder;
