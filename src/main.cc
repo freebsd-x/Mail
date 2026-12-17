@@ -218,12 +218,6 @@ public:
 
     void start(XBusClient& bus, const std::string& open) {
         XApplication::setTitle("Mail");
-        for (const char* mime : {"message/rfc822", "x-scheme-handler/mailto"}) {
-            MimeSetDefaultRequest req{};
-            per::put(req.mime_type_, mime);
-            per::put(req.app_id_, "com.freebsdx.mail");
-            bus.Call("com.freebsdx.MIME", static_cast<uint32_t>(MimeOpcode::SetDefaultHandler), {reinterpret_cast<const uint8_t*>(&req), sizeof(req)}, nullptr);
-        }
         // A mailto: link opened while this window runs.
         bus.OnBroadcast([this](const XBusMessage& m) {
             if (std::strcmp(m.service_name_, "com.freebsdx.Shell") != 0 || m.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
