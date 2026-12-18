@@ -16,6 +16,7 @@
 #include "mime.h"
 #include "session.h"
 #include "store.h"
+#include "shared/icons.h"
 
 #include "shared/personal_data.h"
 #include "shared/protocol.h"
@@ -161,14 +162,14 @@ public:
         for (const Account& a : accounts_) sessions_.push_back(std::make_unique<Session>(a));
 
         // ── Left ──
-        auto compose = button("✏  Compose", kBlue, [this] { write(fresh()); });
+        auto compose = button(ICON_PENCIL "  Compose", kBlue, [this] { write(fresh()); });
         accounts_col_ = column({});
         folders_col_ = column({}, 2.0f);
         folders_col_->setPadding(8.0f);
         auto folders = wide(std::make_shared<ScrollViewWidget>(folders_col_));
         auto top = column({compose});
         top->setPadding(10.0f);
-        auto bottom = column({button("⟳  Sync", kGrey, [this] { look(); sync(); }), button("Account settings", kGrey, [this] { editAccount(account_); }),
+        auto bottom = column({button(ICON_ROTATE_RIGHT "  Sync", kGrey, [this] { look(); sync(); }), button("Account settings", kGrey, [this] { editAccount(account_); }),
                               button("+ Add Account", kGrey, [this] { editAccount(-1); })}, 4.0f);
         bottom->setPadding(10.0f);
         auto left = column({accounts_col_, top, folders, bottom});
@@ -432,7 +433,7 @@ private:
     }
     void folderRow(const Folder& f) {
         if (!f.opens) return;
-        static constexpr const char* kIcons[] = {"🗀", "📥", "📤", "✏", "🗑", "⚠", "🗄", "📚"};
+        static constexpr const char* kIcons[] = {ICON_FOLDER_PLAIN, ICON_INBOX, ICON_OUTBOX, ICON_PENCIL, ICON_TRASH, ICON_WARNING, ICON_ARCHIVE, ICON_BOOKS};
         const bool here = f.name == folder_.name && f.is == folder_.is;
         auto name = label(per::cut(nameOf(f), 26), 13.0f, here ? Color{1.0f, 1.0f, 1.0f, 1.0f} : Color{0.75f, 0.75f, 0.75f, 1.0f});
         auto r = row({label(kIcons[static_cast<size_t>(f.is)], 13.0f, {1.0f, 1.0f, 1.0f, 1.0f}), wide(name)});
@@ -671,7 +672,7 @@ private:
         else {
             s = uids_known_ ? count(uids_.size() + drafts_.size(), "message") : kept_.mails.empty() ? "" : count(kept_.mails.size(), "message");
             if (!query_.empty() && uids_known_) s = count(uids_.size(), "message") + " found";
-            if (busy_) s += s.empty() ? "Syncing…" : "  ⟳";
+            if (busy_) s += s.empty() ? "Syncing…" : "  " ICON_ROTATE_RIGHT;
         }
         status_->setColor(error_.empty() ? kDim : kWrong);
         if (status_->getText() != s) status_->setText(s);
@@ -722,7 +723,7 @@ private:
         auto text = wide(column({from, label(per::cut(subjectOf(m), 36), 11.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 3.0f));
         auto side = std::make_shared<FlexColumn>(Widgets{label(shortDate(m.date), 10.0f, kDim)});
         side->setCrossAxisAlignment(CrossAxisAlignment::End);
-        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? "↩ " : "") + (m.files ? "file" : ""), 10.0f, kDim));
+        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? ICON_REPLY " " : "") + (m.files ? "file" : ""), 10.0f, kDim));
         auto r = row({dot, text, side});
         r->setFixedSize(0.0f, 56.0f);
         r->setPadding(10.0f);
@@ -875,11 +876,11 @@ private:
 
         auto buttons = row({});
         buttons->setPadding(8.0f);
-        if (folder_.is == Folder::Is::Drafts && open_uid_) buttons->addChild(button("✏ Edit", kBlue, [this] { editServerDraft(); }));
+        if (folder_.is == Folder::Is::Drafts && open_uid_) buttons->addChild(button(ICON_PENCIL " Edit", kBlue, [this] { editServerDraft(); }));
         else {
-            buttons->addChild(button("↩ Reply", kGrey, [this] { reply(false); }));
+            buttons->addChild(button(ICON_REPLY " Reply", kGrey, [this] { reply(false); }));
             buttons->addChild(button("Reply all", kGrey, [this] { reply(true); }));
-            buttons->addChild(button("→ Forward", kGrey, [this] { forward(); }));
+            buttons->addChild(button(ICON_ARROW_RIGHT " Forward", kGrey, [this] { forward(); }));
         }
         if (open_uid_) {
             buttons->addChild(button(m.seen ? "Mark unread" : "Mark read", kGrey, [this] {
@@ -1162,7 +1163,7 @@ private:
     void showFiles() {
         files_col_->clearChildren();
         for (size_t i = 0; i < draft_->files.size(); ++i) {
-            auto away = button(" ✕ ", kGrey, [this, i] {
+            auto away = button(" " ICON_CLOSE " ", kGrey, [this, i] {
                 if (sending_ || !draft_ || i >= draft_->files.size()) return;
                 draft_->files.erase(draft_->files.begin() + static_cast<std::ptrdiff_t>(i));
                 files_changed_ = true;
@@ -1180,7 +1181,7 @@ private:
         auto heading = label("New Message", 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
         heading->setFontWeight(600);
         draft_said_ = label("", 11.0f, kDim);
-        form->addChild(row({heading, button("Send ➤", kBlue, [this] { send(); }), button("Discard", kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
+        form->addChild(row({heading, button("Send " ICON_SEND, kBlue, [this] { send(); }), button("Discard", kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
 
         const auto field = [&](const char* name, std::string Draft::*which, bool people) {
             auto in = std::make_shared<TextInputWidget>((*draft_).*which);
