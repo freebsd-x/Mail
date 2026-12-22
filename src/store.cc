@@ -1,4 +1,5 @@
 #include "store.h"
+#include "shared/app_data.h"
 #include "shared/personal_data.h"
 #include "xkit/media_file.h"
 #include "xserver/unique_fd.h"
@@ -88,8 +89,7 @@ long long number(const Fields& f, const char* key) { return fbx::shared::persona
 }  // namespace
 
 void open() {
-    const char* home = std::getenv("HOME");
-    g_path = std::string(home ? home : "/tmp") + "/.freebsdx-mail";
+    g_path = fbx::shared::appdata::data("com.freebsdx.mail", "mail");   // (was ~/.freebsdx-mail)
     (void)::mkdir(g_path.c_str(), 0700);
     (void)::chmod(g_path.c_str(), 0700);
     g_root = ::open(g_path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

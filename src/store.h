@@ -1,5 +1,5 @@
 #pragma once
-// What Mail keeps on this computer, under ~/.freebsdx-mail: the accounts (with their
+// What Mail keeps on this computer, under its data folder (shared/app_data.h): the accounts (with their
 // passwords, so it's the user's alone), what it has fetched, and drafts.
 //
 // The app is sandboxed: past start-up this folder, opened before, is the one place it
