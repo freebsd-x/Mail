@@ -21,7 +21,9 @@
 #include "shared/personal_data.h"
 #include "shared/protocol.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
 #include "xkit/dialog.h"
+#include "xkit/local_time.h"
 #include "xkit/file_dialog.h"
 #include "xkit/media_file.h"
 #include "xkit/menu.h"
@@ -97,12 +99,14 @@ std::tm local(std::time_t t) {
 constexpr const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 std::string clockText(std::time_t t) {
     const std::tm tm = local(t);
+    if (fbx::xkit::korean()) return fbx::xkit::localTime(tm, "%H:%M", fbx::xkit::kClock, true);
     char b[8];
     std::snprintf(b, sizeof(b), "%02d:%02d", tm.tm_hour, tm.tm_min);
     return b;
 }
 std::string longDate(std::time_t t) {
     const std::tm tm = local(t);
+    if (t && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kShortDay | fbx::xkit::kClock, true);
     return t ? std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday) + ", " + std::to_string(tm.tm_year + 1900) + "  " + clockText(t) : "";
 }
 // "14:05" today, "Nov 5" this year, "2024-11-05" before.
@@ -110,7 +114,7 @@ std::string shortDate(std::time_t t) {
     if (!t) return "";
     const std::tm tm = local(t), now = local(std::time(nullptr));
     if (tm.tm_year == now.tm_year && tm.tm_yday == now.tm_yday) return clockText(t);
-    if (tm.tm_year == now.tm_year) return std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday);
+    if (tm.tm_year == now.tm_year) return fbx::xkit::korean() ? fbx::xkit::localTime(tm, "", fbx::xkit::kMonthDay, true) : std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday);
     char b[32];
     std::snprintf(b, sizeof(b), "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     return b;
@@ -121,7 +125,17 @@ std::string sizeText(size_t n) {
     std::snprintf(b, sizeof(b), n < 1024 * 1024 ? "%.0f KB" : "%.1f MB", static_cast<double>(n) / (n < 1024 * 1024 ? 1024.0 : 1048576.0));
     return b;
 }
-std::string count(size_t n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
+// "3 messages", in the desktop's language: the catalog has "{0} message" and "{0} messages".
+std::string count(size_t n, const char* what) { return fbx::xkit::trf("{0} " + std::string(what) + (n == 1 ? "" : "s"), {std::to_string(n)}); }
+
+// Words the catalog has in another sense (the Archive app, a date's To).
+std::string mailWord(const std::string& w) {
+    if (fbx::xkit::korean()) {
+        static const std::map<std::string, std::string> kHere{{"Archive", "보관함"}, {"To", "받는 사람"}};
+        if (const auto it = kHere.find(w); it != kHere.end()) return it->second;
+    }
+    return fbx::xkit::tr(w);
+}
 
 std::string lowered(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -162,15 +176,15 @@ public:
         for (const Account& a : accounts_) sessions_.push_back(std::make_unique<Session>(a));
 
         // ── Left ──
-        auto compose = button(ICON_PENCIL "  Compose", kBlue, [this] { write(fresh()); });
+        auto compose = button(ICON_PENCIL "  " + fbx::xkit::tr("Compose"), kBlue, [this] { write(fresh()); });
         accounts_col_ = column({});
         folders_col_ = column({}, 2.0f);
         folders_col_->setPadding(8.0f);
         auto folders = wide(std::make_shared<ScrollViewWidget>(folders_col_));
         auto top = column({compose});
         top->setPadding(10.0f);
-        auto bottom = column({button(ICON_ROTATE_RIGHT "  Sync", kGrey, [this] { look(); sync(); }), button("Account settings", kGrey, [this] { editAccount(account_); }),
-                              button("+ Add Account", kGrey, [this] { editAccount(-1); })}, 4.0f);
+        auto bottom = column({button(ICON_ROTATE_RIGHT "  " + fbx::xkit::tr("Sync"), kGrey, [this] { look(); sync(); }), button(fbx::xkit::tr("Account settings"), kGrey, [this] { editAccount(account_); }),
+                              button(fbx::xkit::tr("+ Add Account"), kGrey, [this] { editAccount(-1); })}, 4.0f);
         bottom->setPadding(10.0f);
         auto left = column({accounts_col_, top, folders, bottom});
         left->setFixedSize(200.0f, 0.0f);
@@ -182,13 +196,13 @@ public:
         title_row_ = row({});
         title_row_->setPadding(10.0f);
         search_ = std::make_shared<TextInputWidget>();
-        search_->setPlaceholder("Search this folder…");
+        search_->setPlaceholder(fbx::xkit::tr("Search this folder…"));
         search_->setFontSize(13.0f);
         search_->setFixedSize(0.0f, 28.0f);
         search_->setBackgroundColor(Color{0.17f, 0.17f, 0.20f, 1.0f});
         search_->setBorderRadius(6.0f);
         search_->setPadding(6.0f);
-        search_->setAccessibilityLabel("Search this folder");
+        search_->setAccessibilityLabel(fbx::xkit::tr("Search this folder"));
         search_->setOnSubmit([this](const std::string& q) { find(q); });
         search_->setOnChanged([this](const std::string& q) { if (q.empty() && !query_.empty()) find(""); });
         auto search = column({search_});
@@ -218,7 +232,7 @@ public:
     }
 
     void start(XBusClient& bus, const std::string& open) {
-        XApplication::setTitle("Mail");
+        XApplication::setTitle(fbx::xkit::tr("Mail"));
         // A mailto: link opened while this window runs.
         bus.OnBroadcast([this](const XBusMessage& m) {
             if (std::strcmp(m.service_name_, "com.freebsdx.Shell") != 0 || m.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
@@ -289,13 +303,13 @@ private:
         folders_.clear();
         folder_ = {"INBOX", "Inbox", Folder::Is::Inbox};
         accounts_col_->clearChildren();
-        if (!any()) accounts_col_->addChild(label("No account", 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
+        if (!any()) accounts_col_->addChild(label(fbx::xkit::tr("No account"), 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
         else if (accounts_.size() == 1) accounts_col_->addChild(label(account().email, 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
         else {
             std::vector<std::string> names;
             for (const Account& a : accounts_) names.push_back(a.email);
             auto choose = std::make_shared<DropdownWidget>(names, i, [this](int to) { keepDraft(); useAccount(to); sync(); });
-            choose->setAccessibilityLabel("Account");
+            choose->setAccessibilityLabel(fbx::xkit::tr("Account"));
             accounts_col_->addChild(choose);
         }
         accounts_col_->setPadding(10.0f);
@@ -315,15 +329,15 @@ private:
         form->addChild(std::make_shared<Spacer>(0, 6));
         const auto field = [&form](const char* name, const std::string& value, const char* hint, bool secret = false) {
             auto in = std::make_shared<TextInputWidget>(value);
-            in->setPlaceholder(hint);
+            in->setPlaceholder(fbx::xkit::tr(hint));
             in->setFontSize(13.0f);
             in->setFixedSize(0.0f, 28.0f);
             in->setPadding(6.0f);
             in->setBorderRadius(6.0f);
             in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
             in->setPasswordMode(secret);
-            in->setAccessibilityLabel(name);
-            form->addChild(label(name, 11.0f, {0.65f, 0.65f, 0.65f, 1.0f}));
+            in->setAccessibilityLabel(fbx::xkit::tr(name));
+            form->addChild(label(fbx::xkit::tr(name), 11.0f, {0.65f, 0.65f, 0.65f, 1.0f}));
             form->addChild(in);
             return in;
         };
@@ -355,9 +369,9 @@ private:
             a.smtp_host = trimmed(smtp->text());
             a.username = trimmed(user->text()).empty() ? a.email : trimmed(user->text());
             const long long in = per::intOr(trimmed(imap_port->text()), 1, 65535, 0), out = per::intOr(trimmed(smtp_port->text()), 1, 65535, 0);
-            if (!plausible({"", a.email})) return wrong->setText("Enter the email address.");
-            if (a.imap_host.empty() || a.smtp_host.empty()) return wrong->setText("Enter both servers: your mail service says which they are.");
-            if (!in || !out) return wrong->setText("A port is a number, such as 993.");
+            if (!plausible({"", a.email})) return wrong->setText(fbx::xkit::tr("Enter the email address."));
+            if (a.imap_host.empty() || a.smtp_host.empty()) return wrong->setText(fbx::xkit::tr("Enter both servers: your mail service says which they are."));
+            if (!in || !out) return wrong->setText(fbx::xkit::tr("A port is a number, such as 993."));
             if (in != old.imap_port || is_new) a.imap_ssl = in == 993;
             if (out != old.smtp_port || is_new) a.smtp_ssl = out == 465;
             a.imap_port = static_cast<uint16_t>(in);
@@ -369,7 +383,7 @@ private:
             }
             std::vector<Account> all = accounts_;
             if (is_new) all.push_back(a); else all[static_cast<size_t>(which)] = a;
-            if (!store::save(all)) return wrong->setText("The account couldn't be saved. Is the disk full?");
+            if (!store::save(all)) return wrong->setText(fbx::xkit::tr("The account couldn't be saved. Is the disk full?"));
             accounts_ = std::move(all);
             const size_t i = is_new ? accounts_.size() - 1 : static_cast<size_t>(which);
             if (is_new) sessions_.emplace_back();
@@ -377,10 +391,10 @@ private:
             useAccount(static_cast<int>(i));
             look();
             sync();
-        }), button("Cancel", kGrey, [this] { showRight(); })});
+        }), button(fbx::xkit::tr("Cancel"), kGrey, [this] { showRight(); })});
         if (!is_new)
-            buttons->addChild(button("Remove", kRed, [=, this] {
-                Dialog::confirm("Remove this account?", old.email + " and its drafts are taken off this computer. Its mail stays on the server.", "Remove", [=, this] {
+            buttons->addChild(button(fbx::xkit::tr("Remove"), kRed, [=, this] {
+                Dialog::confirm("Remove this account?", fbx::xkit::trf("{0} and its drafts are taken off this computer. Its mail stays on the server.", {old.email}), "Remove", [=, this] {
                     for (const Draft& d : store::drafts(old)) store::remove(old, d.id);
                     accounts_.erase(accounts_.begin() + which);
                     sessions_.erase(sessions_.begin() + which);
@@ -406,13 +420,13 @@ private:
 
     static std::string nameOf(const Folder& f) {
         switch (f.is) {
-            case Folder::Is::Inbox: return "Inbox";
-            case Folder::Is::Sent: return "Sent";
-            case Folder::Is::Drafts: return "Drafts";
-            case Folder::Is::Trash: return "Trash";
-            case Folder::Is::Junk: return "Junk";
-            case Folder::Is::Archive: return "Archive";
-            case Folder::Is::All: return "All mail";
+            case Folder::Is::Inbox: return fbx::xkit::tr("Inbox");
+            case Folder::Is::Sent: return fbx::xkit::tr("Sent");
+            case Folder::Is::Drafts: return fbx::xkit::tr("Drafts");
+            case Folder::Is::Trash: return fbx::xkit::tr("Trash");
+            case Folder::Is::Junk: return fbx::xkit::tr("Junk");
+            case Folder::Is::Archive: return mailWord("Archive");
+            case Folder::Is::All: return fbx::xkit::tr("All mail");
             default: return f.shown;
         }
     }
@@ -444,7 +458,7 @@ private:
         b->setFixedSize(0.0f, 30.0f);
         b->setBorderRadius(6.0f);
         b->setBackgroundColor(here ? Color{0.18f, 0.28f, 0.44f, 1.0f} : kClear);
-        b->setAccessibilityLabel(nameOf(f) + (f.unseen > 0 ? ", " + std::to_string(f.unseen) + " unread" : ""));
+        b->setAccessibilityLabel(f.unseen > 0 ? fbx::xkit::trf("{0}, {1} unread", {nameOf(f), std::to_string(f.unseen)}) : nameOf(f));
         folders_col_->addChild(b);
     }
 
@@ -638,9 +652,9 @@ private:
         if (!bus) return;
         for (size_t i = 0; i < (fresh.size() > 3 ? 1 : fresh.size()); ++i) {
             NotificationPayload p{};
-            per::put(p.app_name_, "Mail");
+            per::put(p.app_name_, fbx::xkit::tr("Mail"));
             per::put(p.title_, fresh.size() > 3 ? count(fresh.size(), "new message") : senderOf(fresh[i]));
-            per::put(p.message_, fresh.size() > 3 ? "From " + senderOf(fresh[0]) + " and others" : subjectOf(fresh[i]));
+            per::put(p.message_, fresh.size() > 3 ? fbx::xkit::trf("From {0} and others", {senderOf(fresh[0])}) : subjectOf(fresh[i]));
             const std::string opens = "mail:" + account + "|" + (fresh.size() > 3 ? "" : std::to_string(fresh[i].uid));
             bus->Call("com.freebsdx.Notification", static_cast<uint32_t>(NotificationOpcode::Post), {reinterpret_cast<const uint8_t*>(&p), sizeof(p)},
                       [bus, opens](const XBusMessage& m) {
@@ -659,20 +673,20 @@ private:
 
     // ── The list ────────────────────────────────────────────────────────────
 
-    static std::string subjectOf(const Mail& m) { return m.subject.empty() ? "(no subject)" : m.subject; }
+    static std::string subjectOf(const Mail& m) { return m.subject.empty() ? fbx::xkit::tr("(no subject)") : m.subject; }
     static std::string senderOf(const Mail& m) {
         const auto a = addresses(m.from);
-        return a.empty() ? "(unknown)" : a[0].shown();
+        return a.empty() ? fbx::xkit::tr("(unknown)") : a[0].shown();
     }
 
     void showStatus() {
         std::string s;
         if (!any()) s = "";
-        else if (!error_.empty()) s = "Sync failed: " + error_;
+        else if (!error_.empty()) s = fbx::xkit::trf("Sync failed: {0}", {fbx::xkit::tr(error_)});
         else {
             s = uids_known_ ? count(uids_.size() + drafts_.size(), "message") : kept_.mails.empty() ? "" : count(kept_.mails.size(), "message");
-            if (!query_.empty() && uids_known_) s = count(uids_.size(), "message") + " found";
-            if (busy_) s += s.empty() ? "Syncing…" : "  " ICON_ROTATE_RIGHT;
+            if (!query_.empty() && uids_known_) s = fbx::xkit::trf("Found: {0}", {count(uids_.size(), "message")});
+            if (busy_) s += s.empty() ? fbx::xkit::tr("Syncing…") : "  " ICON_ROTATE_RIGHT;
         }
         status_->setColor(error_.empty() ? kDim : kWrong);
         if (status_->getText() != s) status_->setText(s);
@@ -680,9 +694,9 @@ private:
 
     void showList() {
         title_row_->clearChildren();
-        title_->setText(any() ? nameOf(folder_) : "Mail");
+        title_->setText(any() ? nameOf(folder_) : fbx::xkit::tr("Mail"));
         title_row_->addChild(wide(title_));
-        if (folder_.is == Folder::Is::Trash && !kept_.mails.empty() && query_.empty()) title_row_->addChild(button("Empty Trash", kRed, [this] { emptyTrash(); }));
+        if (folder_.is == Folder::Is::Trash && !kept_.mails.empty() && query_.empty()) title_row_->addChild(button(fbx::xkit::tr("Empty Trash"), kRed, [this] { emptyTrash(); }));
         list_col_->clearChildren();
         drafts_ = any() && folder_.is == Folder::Is::Drafts && query_.empty() ? store::drafts(account()) : std::vector<Draft>{};
         for (const Draft& d : drafts_) {
@@ -692,7 +706,7 @@ private:
             m.date = d.changed;
             m.files = !d.files.empty();
             m.seen = true;
-            listRow(m, draft_ && draft_->id == d.id, "Draft" + (d.to.empty() ? "" : " to " + shownList(d.to)), [this, d] {
+            listRow(m, draft_ && draft_->id == d.id, d.to.empty() ? fbx::xkit::tr("Draft") : fbx::xkit::trf("Draft to {0}", {shownList(d.to)}), [this, d] {
                 Draft whole = d;
                 if (!store::loadFiles(account(), whole)) return Toast::show("This draft's files couldn't be read"), void();
                 write(std::move(whole));
@@ -701,9 +715,9 @@ private:
         showStatus();
         const bool outgoing = folder_.is == Folder::Is::Sent || folder_.is == Folder::Is::Drafts;
         for (const Mail& m : kept_.mails)
-            listRow(m, open_uid_ == m.uid, outgoing ? "To: " + shownList(m.to) : senderOf(m), [this, uid = m.uid] { open(uid); });
+            listRow(m, open_uid_ == m.uid, outgoing ? fbx::xkit::trf("To: {0}", {shownList(m.to)}) : senderOf(m), [this, uid = m.uid] { open(uid); });
         if (kept_.mails.empty() && drafts_.empty() && any()) {
-            auto none = label(busy_ && !uids_known_ ? "Syncing…" : !query_.empty() ? "Nothing found" : "No messages", 12.0f, kDim);
+            auto none = label(fbx::xkit::tr(busy_ && !uids_known_ ? "Syncing…" : !query_.empty() ? "Nothing found" : "No messages"), 12.0f, kDim);
             none->setPadding(14.0f);
             list_col_->addChild(none);
         }
@@ -729,7 +743,7 @@ private:
         r->setPadding(10.0f);
         auto b = std::make_shared<ButtonWidget>(r, std::move(then));
         b->setBackgroundColor(here ? Color{0.16f, 0.28f, 0.50f, 1.0f} : !m.seen ? Color{0.14f, 0.14f, 0.18f, 1.0f} : Color{0.12f, 0.12f, 0.14f, 1.0f});
-        b->setAccessibilityLabel((m.seen ? "" : "Unread, ") + who + ", " + subjectOf(m) + ", " + shortDate(m.date));
+        b->setAccessibilityLabel(fbx::xkit::trf(m.seen ? "{0}, {1}, {2}" : "Unread, {0}, {1}, {2}", {who, subjectOf(m), shortDate(m.date)}));
         list_col_->addChild(b);
     }
 
@@ -814,7 +828,7 @@ private:
                 if (error.empty()) { if (then) then(); return; }
                 read_.clear();
                 gone_.clear();
-                Toast::show("That didn't work: " + error, 6000);
+                Toast::show(fbx::xkit::trf("That didn't work: {0}", {fbx::xkit::tr(error)}), 6000);
                 sync();
             });
         });
@@ -842,7 +856,7 @@ private:
         moveTo(uid, trash ? trash->name : "Trash", !trash, "Moved to Trash");
     }
     void emptyTrash() {
-        Dialog::confirm("Empty the Trash?", count(uids_known_ ? uids_.size() : kept_.mails.size(), "message") + " will be gone for good, from the server too.", "Empty Trash", [this] {
+        Dialog::confirm("Empty the Trash?", fbx::xkit::trf("{0} will be gone for good, from the server too.", {count(uids_known_ ? uids_.size() : kept_.mails.size(), "message")}), "Empty Trash", [this] {
             if (folder_.is != Folder::Is::Trash) return;
             for (const Mail& m : kept_.mails) store::forget(account(), folder_.name, m.uid);
             kept_.mails.clear();
@@ -858,7 +872,7 @@ private:
         link_ = nullptr;
         if (draft_) return showForm();
         if (!message_ && !open_uid_) {
-            auto none = label(accounts_.empty() ? "Add an account to get started" : "Select a message", 14.0f, {0.50f, 0.50f, 0.50f, 1.0f});
+            auto none = label(fbx::xkit::tr(accounts_.empty() ? "Add an account to get started" : "Select a message"), 14.0f, {0.50f, 0.50f, 0.50f, 1.0f});
             none->setPadding(40.0f);
             right_->addChild(none);
             return;
@@ -866,9 +880,9 @@ private:
         const Mail& m = reading_;
         auto subject = label(subjectOf(m), 16.0f, {1.0f, 1.0f, 1.0f, 1.0f});
         subject->setFontWeight(600);
-        auto head = column({subject, label("From: " + m.from, 12.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 4.0f);
-        if (!m.to.empty()) head->addChild(label("To: " + m.to, 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
-        if (!m.cc.empty()) head->addChild(label("Cc: " + m.cc, 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
+        auto head = column({subject, label(fbx::xkit::trf("From: {0}", {m.from}), 12.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 4.0f);
+        if (!m.to.empty()) head->addChild(label(fbx::xkit::trf("To: {0}", {m.to}), 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
+        if (!m.cc.empty()) head->addChild(label(fbx::xkit::trf("Cc: {0}", {m.cc}), 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
         if (m.date) head->addChild(label(longDate(m.date), 11.0f, kDim));
         head->setPadding(16.0f);
         head->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
@@ -876,14 +890,14 @@ private:
 
         auto buttons = row({});
         buttons->setPadding(8.0f);
-        if (folder_.is == Folder::Is::Drafts && open_uid_) buttons->addChild(button(ICON_PENCIL " Edit", kBlue, [this] { editServerDraft(); }));
+        if (folder_.is == Folder::Is::Drafts && open_uid_) buttons->addChild(button(ICON_PENCIL " " + fbx::xkit::tr("Edit"), kBlue, [this] { editServerDraft(); }));
         else {
-            buttons->addChild(button(ICON_REPLY " Reply", kGrey, [this] { reply(false); }));
-            buttons->addChild(button("Reply all", kGrey, [this] { reply(true); }));
-            buttons->addChild(button(ICON_ARROW_RIGHT " Forward", kGrey, [this] { forward(); }));
+            buttons->addChild(button(ICON_REPLY " " + fbx::xkit::tr("Reply"), kGrey, [this] { reply(false); }));
+            buttons->addChild(button(fbx::xkit::tr("Reply all"), kGrey, [this] { reply(true); }));
+            buttons->addChild(button(ICON_ARROW_RIGHT " " + fbx::xkit::tr("Forward"), kGrey, [this] { forward(); }));
         }
         if (open_uid_) {
-            buttons->addChild(button(m.seen ? "Mark unread" : "Mark read", kGrey, [this] {
+            buttons->addChild(button(fbx::xkit::tr(m.seen ? "Mark unread" : "Mark read"), kGrey, [this] {
                 mark(open_uid_, !reading_.seen);
                 showRight();
                 showList();
@@ -891,13 +905,13 @@ private:
             std::vector<MenuItem> places;
             for (const Folder& f : folders_)
                 if (f.opens && f.name != folder_.name && f.is != Folder::Is::All && f.is != Folder::Is::Drafts)
-                    places.push_back({nameOf(f), [this, f, uid = open_uid_] { if (uid == open_uid_) moveTo(uid, f.name, false, "Moved to " + nameOf(f)); }});
-            if (!places.empty()) buttons->addChild(button("Move to…", kGrey, [places] {
+                    places.push_back({nameOf(f), [this, f, uid = open_uid_] { if (uid == open_uid_) moveTo(uid, f.name, false, fbx::xkit::trf("Moved to {0}", {nameOf(f)})); }});
+            if (!places.empty()) buttons->addChild(button(fbx::xkit::tr("Move to…"), kGrey, [places] {
                 float x = 0, y = 0;
                 XApplication::cursorPosition(x, y);
                 Menu::showAt(x, y, places);
             }));
-            if (folder_.is != Folder::Is::Trash) buttons->addChild(button("Delete", kRed, [this] { remove(open_uid_); }));
+            if (folder_.is != Folder::Is::Trash) buttons->addChild(button(fbx::xkit::tr("Delete"), kRed, [this] { remove(open_uid_); }));
         }
         right_->addChild(buttons);
 
@@ -906,10 +920,10 @@ private:
             files->setPadding(8.0f);
             for (size_t i = 0; i < message_->files.size(); ++i) {
                 const File& f = message_->files[i];
-                auto open = button("Open", kGrey, [this, i] { openFile(i); });
-                auto save = button("Save…", kGrey, [this, i] { saveFile(i); });
-                open->setAccessibilityLabel("Open " + f.name);
-                save->setAccessibilityLabel("Save " + f.name);
+                auto open = button(fbx::xkit::tr("Open"), kGrey, [this, i] { openFile(i); });
+                auto save = button(fbx::xkit::tr("Save…"), kGrey, [this, i] { saveFile(i); });
+                open->setAccessibilityLabel(fbx::xkit::trf("Open {0}", {f.name}));
+                save->setAccessibilityLabel(fbx::xkit::trf("Save {0}", {f.name}));
                 files->addChild(row({wide(label(per::cut(f.name, 60) + "  (" + sizeText(f.data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})), open, save}));
             }
             if (message_->files.size() > 4) {
@@ -918,8 +932,8 @@ private:
                 right_->addChild(some);
             } else right_->addChild(files);
         }
-        const std::string text = message_ ? (message_->text.empty() ? "(This message has no text.)" : message_->text)
-                                          : load_error_.empty() ? "Loading…" : "This message couldn't be loaded: " + load_error_;
+        const std::string text = message_ ? (message_->text.empty() ? fbx::xkit::tr("(This message has no text.)") : message_->text)
+                                          : load_error_.empty() ? fbx::xkit::tr("Loading…") : fbx::xkit::trf("This message couldn't be loaded: {0}", {fbx::xkit::tr(load_error_)});
         right_->addChild(body(text, message_ ? message_->links : std::vector<Link>{}));
     }
 
@@ -930,7 +944,7 @@ private:
         area->setFontSize(13.0f);
         area->setPadding(12.0f);
         area->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
-        area->setAccessibilityLabel("Message");
+        area->setAccessibilityLabel(fbx::xkit::tr("Message"));
         area->setOnChanged([text, shown = std::weak_ptr(area)](const std::string& now) {
             if (auto w = shown.lock(); w && now != text) w->setText(text);
         });
@@ -1007,16 +1021,16 @@ private:
             h.handler_.app_id_[sizeof(h.handler_.app_id_) - 1] = '\0';
             h.handler_.app_name_[sizeof(h.handler_.app_name_) - 1] = '\0';
             if (!h.count_) { Toast::show("No app can open this kind of file. Save it instead."); return; }
-            Toast::show(std::string("Opening with ") + h.handler_.app_name_ + "…");
+            Toast::show(fbx::xkit::trf("Opening with {0}…", {fbx::xkit::tr(h.handler_.app_name_)}));
             launch(h.handler_.app_id_, path);
         });
     }
     void saveFile(size_t i) {
         auto* bus = XApplication::getBus();
         if (!bus || !message_ || i >= message_->files.size()) return;
-        XFileDialog::pickToSave(*bus, "Save attachment", message_->files[i].name, [message = message_, i](XFileDialog::Picked p) {
+        XFileDialog::pickToSave(*bus, fbx::xkit::tr("Save attachment"), message_->files[i].name, [message = message_, i](XFileDialog::Picked p) {
             if (p.cancelled) return;
-            Toast::show(writeWhole(p.fd.get(), message->files[i].data) ? "Saved " + message->files[i].name : "The file couldn't be written");
+            Toast::show(writeWhole(p.fd.get(), message->files[i].data) ? fbx::xkit::trf("Saved {0}", {message->files[i].name}) : fbx::xkit::tr("The file couldn't be written"));
         });
     }
 
@@ -1082,7 +1096,7 @@ private:
             d.cc = text(cc);
         }
         d.subject = lowered(reading_.subject.substr(0, 3)) == "re:" ? reading_.subject : "Re: " + reading_.subject;
-        d.body = "\n\n" + (reading_.date ? "On " + longDate(reading_.date) + ", " : "") + senderOf(reading_) + " wrote:\n";
+        d.body = "\n\n" + (reading_.date ? fbx::xkit::trf("On {0}, {1} wrote:", {longDate(reading_.date), senderOf(reading_)}) : fbx::xkit::trf("{0} wrote:", {senderOf(reading_)})) + "\n";
         for (size_t at = 0; at <= message_->text.size();) {
             size_t nl = std::min(message_->text.find('\n', at), message_->text.size());
             d.body += (message_->text[at] == '>' ? ">" : "> ") + message_->text.substr(at, nl - at) + "\n";
@@ -1095,8 +1109,8 @@ private:
         if (!message_) return;
         Draft d = fresh();
         d.subject = lowered(reading_.subject.substr(0, 4)) == "fwd:" ? reading_.subject : "Fwd: " + reading_.subject;
-        d.body = "\n\n--- Forwarded message ---\nFrom: " + reading_.from + (reading_.date ? "\nDate: " + longDate(reading_.date) : "") + "\nSubject: " + reading_.subject + "\nTo: " + reading_.to +
-                 (reading_.cc.empty() ? "" : "\nCc: " + reading_.cc) + "\n\n" + message_->text + "\n";
+        d.body = "\n\n--- " + fbx::xkit::tr("Forwarded message") + " ---\n" + fbx::xkit::trf("From: {0}", {reading_.from}) + (reading_.date ? "\n" + fbx::xkit::trf("Date: {0}", {longDate(reading_.date)}) : "") + "\n" + fbx::xkit::trf("Subject: {0}", {reading_.subject}) + "\n" + fbx::xkit::trf("To: {0}", {reading_.to}) +
+                 (reading_.cc.empty() ? "" : "\n" + fbx::xkit::trf("Cc: {0}", {reading_.cc})) + "\n\n" + message_->text + "\n";
         d.files = message_->files;
         write(std::move(d));
     }
@@ -1141,7 +1155,7 @@ private:
         if (ok) files_changed_ = false;
         if (draft_said_) {
             draft_said_->setColor(ok ? kDim : kWrong);
-            draft_said_->setText(ok ? "Draft saved  " + clockText(draft_->changed) : "The draft couldn't be saved. Is the disk full?");
+            draft_said_->setText(ok ? fbx::xkit::trf("Draft saved  {0}", {clockText(draft_->changed)}) : fbx::xkit::tr("The draft couldn't be saved. Is the disk full?"));
         }
     }
     void changed() {
@@ -1170,7 +1184,7 @@ private:
                 changed();
                 showFiles();
             });
-            away->setAccessibilityLabel("Remove " + draft_->files[i].name);
+            away->setAccessibilityLabel(fbx::xkit::trf("Remove {0}", {draft_->files[i].name}));
             files_col_->addChild(row({away, label(per::cut(draft_->files[i].name, 60) + "  (" + sizeText(draft_->files[i].data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})}));
         }
     }
@@ -1178,10 +1192,10 @@ private:
     void showForm() {
         auto form = wide(column({}, 8.0f));
         form->setPadding(20.0f);
-        auto heading = label("New Message", 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+        auto heading = label(fbx::xkit::tr("New Message"), 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
         heading->setFontWeight(600);
         draft_said_ = label("", 11.0f, kDim);
-        form->addChild(row({heading, button("Send " ICON_SEND, kBlue, [this] { send(); }), button("Discard", kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
+        form->addChild(row({heading, button(fbx::xkit::tr("Send") + " " ICON_SEND, kBlue, [this] { send(); }), button(fbx::xkit::tr("Discard"), kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
 
         const auto field = [&](const char* name, std::string Draft::*which, bool people) {
             auto in = std::make_shared<TextInputWidget>((*draft_).*which);
@@ -1190,8 +1204,8 @@ private:
             in->setPadding(6.0f);
             in->setBorderRadius(6.0f);
             in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
-            in->setAccessibilityLabel(name);
-            auto l = label(name, 12.0f, kDim);
+            in->setAccessibilityLabel(mailWord(name));
+            auto l = label(mailWord(name), 12.0f, kDim);
             l->setFixedSize(56.0f, 20.0f);
             form->addChild(row({l, wide(in)}));
             auto hints = row({}, 6.0f);
@@ -1208,14 +1222,14 @@ private:
         field("Cc", &Draft::cc, true);
         field("Subject", &Draft::subject, false);
 
-        form->addChild(row({button("Attach…", kGrey, [this] {
+        form->addChild(row({button(fbx::xkit::tr("Attach…"), kGrey, [this] {
             auto* bus = XApplication::getBus();
             if (!bus) return;
             // The sandbox opens no paths: the user picks, and it's read at once.
-            XFileDialog::pickToOpen(*bus, "Attach File", "", [this](XFileDialog::Picked p) {
+            XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Attach File"), "", [this](XFileDialog::Picked p) {
                 if (p.cancelled) return;
                 std::string data;
-                if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show("That file couldn't be attached" + (p.error.empty() ? std::string(": it may be over 25 MB") : ": " + p.error), 5000); return; }
+                if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show(p.error.empty() ? fbx::xkit::tr("That file couldn't be attached: it may be over 25 MB") : fbx::xkit::trf("That file couldn't be attached: {0}", {p.error}), 5000); return; }
                 attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
             });
         })}));
@@ -1224,11 +1238,11 @@ private:
         showFiles();
 
         auto text = std::make_shared<MultilineTextInputWidget>(draft_->body);
-        text->setPlaceholder("Write your message…");
+        text->setPlaceholder(fbx::xkit::tr("Write your message…"));
         text->setFontSize(13.0f);
         text->setPadding(12.0f);
         text->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
-        text->setAccessibilityLabel("Message");
+        text->setAccessibilityLabel(fbx::xkit::tr("Message"));
         text->setOnChanged([this](const std::string& v) {
             if (!draft_) return;
             start_.reset();
@@ -1295,7 +1309,7 @@ private:
         if (!draft_ || sending_) return;
         const auto wrong = [this](const std::string& s) {
             draft_said_->setColor(kWrong);
-            draft_said_->setText(s);
+            draft_said_->setText(fbx::xkit::tr(s));
         };
         if (!any()) return wrong("Add an account first.");
         Outgoing m;
@@ -1309,8 +1323,8 @@ private:
                 if (!quoted && (c == ',' || c == ';')) { pieces += some; some = false; }
                 else if (c != ' ') some = true;
             }
-            for (const Address& a : *list) if (!plausible(a)) return wrong("“" + a.email + "” isn't an email address.");
-            if (pieces != list->size()) return wrong("There's something in “" + std::string(typed == &draft_->to ? "To" : "Cc") + "” that isn't an email address.");
+            for (const Address& a : *list) if (!plausible(a)) return wrong(fbx::xkit::trf("“{0}” isn't an email address.", {a.email}));
+            if (pieces != list->size()) return wrong(fbx::xkit::tr(typed == &draft_->to ? "There's something in “To” that isn't an email address." : "There's something in “Cc” that isn't an email address."));
         }
         if (m.to.empty()) return wrong("Who is it for? Fill in “To”.");
         const Account a = account();
@@ -1323,7 +1337,7 @@ private:
         saveDraft();
         sending_ = true;
         draft_said_->setColor({0.5f, 0.85f, 0.5f, 1.0f});
-        draft_said_->setText("Sending…");
+        draft_said_->setText(fbx::xkit::tr("Sending…"));
         std::vector<Address> all = m.to;
         all.insert(all.end(), m.cc.begin(), m.cc.end());
         std::thread([this, a, all, m = std::move(m), d = *draft_]() {
@@ -1340,8 +1354,8 @@ private:
             if (here) {
                 sending_ = false;
                 draft_said_->setColor(kWrong);
-                draft_said_->setText("Not sent: " + error);
-            } else Toast::show("“" + per::cut(d.subject, 40) + "” wasn't sent: " + error + ". It's in Drafts.", 8000);
+                draft_said_->setText(fbx::xkit::trf("Not sent: {0}", {fbx::xkit::tr(error)}));
+            } else Toast::show(fbx::xkit::trf("“{0}” wasn't sent: {1}. It's in Drafts.", {per::cut(d.subject, 40), fbx::xkit::tr(error)}), 8000);
             return;
         }
         store::remove(a, d.id);
@@ -1351,7 +1365,7 @@ private:
             showRight();
         }
         if (folder_.is == Folder::Is::Drafts) showList();
-        Toast::show("Sent");
+        Toast::show("The message was sent");
         size_t i = 0;
         while (i < accounts_.size() && accounts_[i].id != a.id) ++i;
         if (i == accounts_.size()) return;
@@ -1376,7 +1390,7 @@ private:
                 if (d.server_uid && !drafts.empty() && !trash.empty() && imap->select(drafts, validity)) (void)imap->move({d.server_uid}, trash);
             }
             XApplication::post([this, error] {
-                if (!error.empty()) Toast::show("It was sent, but no copy could be put in Sent: " + error, 8000);
+                if (!error.empty()) Toast::show(fbx::xkit::trf("It was sent, but no copy could be put in Sent: {0}", {fbx::xkit::tr(error)}), 8000);
                 if (!draft_) sync();
             });
         });
