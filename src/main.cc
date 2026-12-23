@@ -128,10 +128,10 @@ std::string sizeText(size_t n) {
 // "3 messages", in the desktop's language: the catalog has "{0} message" and "{0} messages".
 std::string count(size_t n, const char* what) { return fbx::xkit::trf("{0} " + std::string(what) + (n == 1 ? "" : "s"), {std::to_string(n)}); }
 
-// Words the catalog has in another sense (the Archive app, a date's To).
+// Words the catalog has in another sense (the Archive app, a date's To, the Browser's Forward).
 std::string mailWord(const std::string& w) {
     if (fbx::xkit::korean()) {
-        static const std::map<std::string, std::string> kHere{{"Archive", "보관함"}, {"To", "받는 사람"}};
+        static const std::map<std::string, std::string> kHere{{"Archive", "보관함"}, {"To", "받는 사람"}, {"Forward", "전달"}};
         if (const auto it = kHere.find(w); it != kHere.end()) return it->second;
     }
     return fbx::xkit::tr(w);
@@ -894,7 +894,7 @@ private:
         else {
             buttons->addChild(button(ICON_REPLY " " + fbx::xkit::tr("Reply"), kGrey, [this] { reply(false); }));
             buttons->addChild(button(fbx::xkit::tr("Reply all"), kGrey, [this] { reply(true); }));
-            buttons->addChild(button(ICON_ARROW_RIGHT " " + fbx::xkit::tr("Forward"), kGrey, [this] { forward(); }));
+            buttons->addChild(button(ICON_ARROW_RIGHT " " + mailWord("Forward"), kGrey, [this] { forward(); }));
         }
         if (open_uid_) {
             buttons->addChild(button(fbx::xkit::tr(m.seen ? "Mark unread" : "Mark read"), kGrey, [this] {
