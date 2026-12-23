@@ -874,6 +874,7 @@ private:
         if (!message_ && !open_uid_) {
             auto none = label(fbx::xkit::tr(accounts_.empty() ? "Add an account to get started" : "Select a message"), 14.0f, {0.50f, 0.50f, 0.50f, 1.0f});
             none->setPadding(40.0f);
+            none->setWrap(true);
             right_->addChild(none);
             return;
         }
