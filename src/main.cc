@@ -58,18 +58,28 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t kPage = 50;                              // messages at a time
 constexpr size_t kMostFiles = 25u << 20;                  // what mail servers commonly accept
 constexpr auto   kLook = std::chrono::minutes(5);
-constexpr Color kBlue{0.18f, 0.48f, 0.88f, 1.0f}, kGrey{0.20f, 0.22f, 0.26f, 1.0f}, kRed{0.45f, 0.15f, 0.15f, 1.0f}, kDim{0.58f, 0.58f, 0.60f, 1.0f},
-                kWrong{0.95f, 0.55f, 0.45f, 1.0f}, kClear{0.0f, 0.0f, 0.0f, 0.0f};
+// Colours are the theme's roles (docs/DESIGN.md), so light mode is light: the main button the
+// accent's fill, a plain one raised, deleting the danger fill; quiet words secondary text.
+constexpr ThemeRole kBlue = ThemeRole::AccentFill, kGrey = ThemeRole::SurfaceRaised, kRed = ThemeRole::DangerFill,
+                    kDim = ThemeRole::TextSecondary, kWrong = ThemeRole::Danger;
+constexpr Color kClear = kTransparent;
 
 std::shared_ptr<TextWidget> label(const std::string& text, float size, Color color) {
     auto t = std::make_shared<TextWidget>(text, size);
     t->setColor(color);
     return t;
 }
-std::shared_ptr<ButtonWidget> button(const std::string& text, Color color, std::function<void()> done) {
-    auto b = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(text, 12.0f), std::move(done));
-    b->setBackgroundColor(color);
-    b->setBorderRadius(6.0f);
+std::shared_ptr<TextWidget> label(const std::string& text, float size, ThemeRole role) {
+    auto t = std::make_shared<TextWidget>(text, size);
+    t->setColor(role);
+    return t;
+}
+std::shared_ptr<ButtonWidget> button(const std::string& text, ThemeRole fill, std::function<void()> done) {
+    auto words = std::make_shared<TextWidget>(text, textSize(TextRole::Body));
+    words->setColor(fill == ThemeRole::AccentFill ? ThemeRole::OnAccent : fill == ThemeRole::DangerFill ? ThemeRole::OnDanger : ThemeRole::Text);
+    auto b = std::make_shared<ButtonWidget>(words, std::move(done));
+    b->setBackgroundColor(fill);
+    b->setBorderRadius(radius::control);
     b->setPadding(7.0f);
     return b;
 }
@@ -188,19 +198,19 @@ public:
         bottom->setPadding(10.0f);
         auto left = column({accounts_col_, top, folders, bottom});
         left->setFixedSize(200.0f, 0.0f);
-        left->setBackgroundColor(Color{0.10f, 0.10f, 0.12f, 1.0f});
+        left->setBackgroundColor(ThemeRole::Surface);
 
         // ── Middle ──
-        title_ = label("", 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+        title_ = label("", textSize(TextRole::Subtitle), ThemeRole::Text);
         title_->setFontWeight(600);
         title_row_ = row({});
         title_row_->setPadding(10.0f);
         search_ = std::make_shared<TextInputWidget>();
         search_->setPlaceholder(fbx::xkit::tr("Search this folder…"));
-        search_->setFontSize(13.0f);
+        search_->setFontSize(textSize(TextRole::Body));
         search_->setFixedSize(0.0f, 28.0f);
-        search_->setBackgroundColor(Color{0.17f, 0.17f, 0.20f, 1.0f});
-        search_->setBorderRadius(6.0f);
+        search_->setBackgroundColor(ThemeRole::Background);
+        search_->setBorderRadius(radius::control);
         search_->setPadding(6.0f);
         search_->setAccessibilityLabel(fbx::xkit::tr("Search this folder"));
         search_->setOnSubmit([this](const std::string& q) { find(q); });
@@ -209,19 +219,19 @@ public:
         search->setPadding(8.0f);
         list_col_ = column({}, 1.0f);
         list_ = wide(std::make_shared<ScrollViewWidget>(list_col_));
-        status_ = label("", 10.0f, kDim);
+        status_ = label("", textSize(TextRole::Caption), kDim);
         status_->setPadding(6.0f);
         auto middle = column({title_row_, search, list_, status_});
         middle->setFixedSize(310.0f, 0.0f);
-        middle->setBackgroundColor(Color{0.12f, 0.12f, 0.14f, 1.0f});
+        middle->setBackgroundColor(ThemeRole::Surface);
 
         // ── Right ──
         right_ = wide(column({}));
-        right_->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
+        right_->setBackgroundColor(ThemeRole::Background);
 
         auto root = std::make_shared<FlexRow>(Widgets{left, middle, right_});
         root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-        root->setBackgroundColor(Color{0.08f, 0.08f, 0.09f, 1.0f});
+        root->setBackgroundColor(ThemeRole::Background);
         XApplication::setOnFrame([this] { frame(); });
         XApplication::setOnCloseRequest([this] {
             keepDraft();
@@ -303,8 +313,8 @@ private:
         folders_.clear();
         folder_ = {"INBOX", "Inbox", Folder::Is::Inbox};
         accounts_col_->clearChildren();
-        if (!any()) accounts_col_->addChild(label(fbx::xkit::tr("No account"), 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
-        else if (accounts_.size() == 1) accounts_col_->addChild(label(account().email, 12.0f, {0.75f, 0.75f, 0.75f, 1.0f}));
+        if (!any()) accounts_col_->addChild(label(fbx::xkit::tr("No account"), textSize(TextRole::Body), kDim));
+        else if (accounts_.size() == 1) accounts_col_->addChild(label(account().email, textSize(TextRole::Body), kDim));
         else {
             std::vector<std::string> names;
             for (const Account& a : accounts_) names.push_back(a.email);
@@ -325,19 +335,19 @@ private:
         const Account old = is_new ? Account{} : accounts_[static_cast<size_t>(which)];
         auto form = column({}, 6.0f);
         form->setPadding(28.0f);
-        form->addChild(label(is_new ? "Add Email Account" : "Account Settings", 16.0f, {1.0f, 1.0f, 1.0f, 1.0f}));
+        form->addChild(label(is_new ? "Add Email Account" : "Account Settings", textSize(TextRole::Subtitle), ThemeRole::Text));
         form->addChild(std::make_shared<Spacer>(0, 6));
         const auto field = [&form](const char* name, const std::string& value, const char* hint, bool secret = false) {
             auto in = std::make_shared<TextInputWidget>(value);
             in->setPlaceholder(fbx::xkit::tr(hint));
-            in->setFontSize(13.0f);
+            in->setFontSize(textSize(TextRole::Body));
             in->setFixedSize(0.0f, 28.0f);
             in->setPadding(6.0f);
-            in->setBorderRadius(6.0f);
-            in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+            in->setBorderRadius(radius::control);
+            in->setBackgroundColor(ThemeRole::Background);
             in->setPasswordMode(secret);
             in->setAccessibilityLabel(fbx::xkit::tr(name));
-            form->addChild(label(fbx::xkit::tr(name), 11.0f, {0.65f, 0.65f, 0.65f, 1.0f}));
+            form->addChild(label(fbx::xkit::tr(name), textSize(TextRole::Caption), kDim));
             form->addChild(in);
             return in;
         };
@@ -359,7 +369,7 @@ private:
                     user->setText(v);
                 }
         });
-        auto wrong = label("", 12.0f, kWrong);
+        auto wrong = label("", textSize(TextRole::Body), kWrong);
         auto buttons = row({button(is_new ? "Add Account" : "Save", kBlue, [=, this] {
             Account a = old;
             a.display_name = name->text();
@@ -449,15 +459,15 @@ private:
         if (!f.opens) return;
         static constexpr const char* kIcons[] = {ICON_FOLDER_PLAIN, ICON_INBOX, ICON_OUTBOX, ICON_PENCIL, ICON_TRASH, ICON_WARNING, ICON_ARCHIVE, ICON_BOOKS};
         const bool here = f.name == folder_.name && f.is == folder_.is;
-        auto name = label(per::cut(nameOf(f), 26), 13.0f, here ? Color{1.0f, 1.0f, 1.0f, 1.0f} : Color{0.75f, 0.75f, 0.75f, 1.0f});
-        auto r = row({label(kIcons[static_cast<size_t>(f.is)], 13.0f, {1.0f, 1.0f, 1.0f, 1.0f}), wide(name)});
-        if (f.unseen > 0 && f.is != Folder::Is::Drafts && f.is != Folder::Is::Trash) r->addChild(label(std::to_string(f.unseen), 11.0f, {0.45f, 0.70f, 1.0f, 1.0f}));
+        auto name = label(per::cut(nameOf(f), 26), 13.0f, here ? ThemeRole::Text : ThemeRole::TextSecondary);
+        auto r = row({label(kIcons[static_cast<size_t>(f.is)], textSize(TextRole::Body), ThemeRole::Text), wide(name)});
+        if (f.unseen > 0 && f.is != Folder::Is::Drafts && f.is != Folder::Is::Trash) r->addChild(label(std::to_string(f.unseen), textSize(TextRole::Caption), ThemeRole::AccentText));
         r->setFixedSize(0.0f, 30.0f);
         r->setPadding(6.0f);
         auto b = std::make_shared<ButtonWidget>(r, [this, f] { keepDraft(); openFolder(f); sync(); });
         b->setFixedSize(0.0f, 30.0f);
-        b->setBorderRadius(6.0f);
-        b->setBackgroundColor(here ? Color{0.18f, 0.28f, 0.44f, 1.0f} : kClear);
+        b->setBorderRadius(radius::control);
+        if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kClear);
         b->setAccessibilityLabel(f.unseen > 0 ? fbx::xkit::trf("{0}, {1} unread", {nameOf(f), std::to_string(f.unseen)}) : nameOf(f));
         folders_col_->addChild(b);
     }
@@ -730,19 +740,19 @@ private:
     void listRow(const Mail& m, bool here, const std::string& who, std::function<void()> then) {
         auto dot = column({});
         dot->setFixedSize(6.0f, 6.0f);
-        dot->setBorderRadius(3.0f);
-        dot->setBackgroundColor(m.seen ? kClear : Color{0.3f, 0.6f, 1.0f, 1.0f});
-        auto from = label(per::cut(who, 28), 13.0f, {1.0f, 1.0f, 1.0f, m.seen ? 0.75f : 1.0f});
+        dot->setBorderRadius(radius::pill(6.0f));
+        if (m.seen) dot->setBackgroundColor(kClear); else dot->setBackgroundColor(ThemeRole::Accent);
+        auto from = label(per::cut(who, 28), textSize(TextRole::Body), {1.0f, 1.0f, 1.0f, m.seen ? 0.75f : 1.0f});
         from->setFontWeight(m.seen ? 400 : 600);
-        auto text = wide(column({from, label(per::cut(subjectOf(m), 36), 11.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 3.0f));
-        auto side = std::make_shared<FlexColumn>(Widgets{label(shortDate(m.date), 10.0f, kDim)});
+        auto text = wide(column({from, label(per::cut(subjectOf(m), 36), 11.0f, kDim)}, 3.0f));
+        auto side = std::make_shared<FlexColumn>(Widgets{label(shortDate(m.date), textSize(TextRole::Caption), kDim)});
         side->setCrossAxisAlignment(CrossAxisAlignment::End);
-        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? ICON_REPLY " " : "") + (m.files ? "file" : ""), 10.0f, kDim));
+        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? ICON_REPLY " " : "") + (m.files ? "file" : ""), textSize(TextRole::Caption), kDim));
         auto r = row({dot, text, side});
         r->setFixedSize(0.0f, 56.0f);
         r->setPadding(10.0f);
         auto b = std::make_shared<ButtonWidget>(r, std::move(then));
-        b->setBackgroundColor(here ? Color{0.16f, 0.28f, 0.50f, 1.0f} : !m.seen ? Color{0.14f, 0.14f, 0.18f, 1.0f} : Color{0.12f, 0.12f, 0.14f, 1.0f});
+        b->setBackgroundColor(here ? ThemeRole::AccentSubtle : !m.seen ? ThemeRole::SurfaceRaised : ThemeRole::Surface);
         b->setAccessibilityLabel(fbx::xkit::trf(m.seen ? "{0}, {1}, {2}" : "Unread, {0}, {1}, {2}", {who, subjectOf(m), shortDate(m.date)}));
         list_col_->addChild(b);
     }
@@ -872,21 +882,21 @@ private:
         link_ = nullptr;
         if (draft_) return showForm();
         if (!message_ && !open_uid_) {
-            auto none = label(fbx::xkit::tr(accounts_.empty() ? "Add an account to get started" : "Select a message"), 14.0f, {0.50f, 0.50f, 0.50f, 1.0f});
+            auto none = label(fbx::xkit::tr(accounts_.empty() ? "Add an account to get started" : "Select a message"), 14.0f, kDim);
             none->setPadding(40.0f);
             none->setWrap(true);
             right_->addChild(none);
             return;
         }
         const Mail& m = reading_;
-        auto subject = label(subjectOf(m), 16.0f, {1.0f, 1.0f, 1.0f, 1.0f});
+        auto subject = label(subjectOf(m), textSize(TextRole::Subtitle), ThemeRole::Text);
         subject->setFontWeight(600);
-        auto head = column({subject, label(fbx::xkit::trf("From: {0}", {m.from}), 12.0f, {0.70f, 0.70f, 0.70f, 1.0f})}, 4.0f);
-        if (!m.to.empty()) head->addChild(label(fbx::xkit::trf("To: {0}", {m.to}), 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
-        if (!m.cc.empty()) head->addChild(label(fbx::xkit::trf("Cc: {0}", {m.cc}), 12.0f, {0.60f, 0.60f, 0.60f, 1.0f}));
-        if (m.date) head->addChild(label(longDate(m.date), 11.0f, kDim));
+        auto head = column({subject, label(fbx::xkit::trf("From: {0}", {m.from}), textSize(TextRole::Body), kDim)}, 4.0f);
+        if (!m.to.empty()) head->addChild(label(fbx::xkit::trf("To: {0}", {m.to}), textSize(TextRole::Body), kDim));
+        if (!m.cc.empty()) head->addChild(label(fbx::xkit::trf("Cc: {0}", {m.cc}), textSize(TextRole::Body), kDim));
+        if (m.date) head->addChild(label(longDate(m.date), textSize(TextRole::Caption), kDim));
         head->setPadding(16.0f);
-        head->setBackgroundColor(Color{0.13f, 0.13f, 0.15f, 1.0f});
+        head->setBackgroundColor(ThemeRole::Surface);
         right_->addChild(head);
 
         auto buttons = row({});
@@ -925,7 +935,7 @@ private:
                 auto save = button(fbx::xkit::tr("Save…"), kGrey, [this, i] { saveFile(i); });
                 open->setAccessibilityLabel(fbx::xkit::trf("Open {0}", {f.name}));
                 save->setAccessibilityLabel(fbx::xkit::trf("Save {0}", {f.name}));
-                files->addChild(row({wide(label(per::cut(f.name, 60) + "  (" + sizeText(f.data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})), open, save}));
+                files->addChild(row({wide(label(per::cut(f.name, 60) + "  (" + sizeText(f.data.size()) + ")", 12.0f, ThemeRole::Text)), open, save}));
             }
             if (message_->files.size() > 4) {
                 auto some = std::make_shared<ScrollViewWidget>(files);
@@ -942,9 +952,9 @@ private:
     // put back as it was. Where the caret is on a link, a line below says where that goes.
     std::shared_ptr<Widget> body(const std::string& text, const std::vector<Link>& links) {
         auto area = std::make_shared<MultilineTextInputWidget>(text);
-        area->setFontSize(13.0f);
+        area->setFontSize(textSize(TextRole::Body));
         area->setPadding(12.0f);
-        area->setBackgroundColor(Color{0.09f, 0.09f, 0.10f, 1.0f});
+        area->setBackgroundColor(ThemeRole::Background);
         area->setAccessibilityLabel(fbx::xkit::tr("Message"));
         area->setOnChanged([text, shown = std::weak_ptr(area)](const std::string& now) {
             if (auto w = shown.lock(); w && now != text) w->setText(text);
@@ -978,10 +988,10 @@ private:
             if (url == link_shown_ || !link_) return;
             link_shown_ = url;
             link_->clearChildren();
-            link_->setBackgroundColor(url.empty() ? kClear : Color{0.13f, 0.13f, 0.15f, 1.0f});
+            if (url.empty()) link_->setBackgroundColor(kClear); else link_->setBackgroundColor(ThemeRole::Surface);
             if (!url.empty()) {
                 link_->addChild(button(url.starts_with("mailto:") ? "Write" : "Open", kBlue, [this, url] { follow(url); }));
-                link_->addChild(wide(label(url.size() > 110 ? url.substr(0, 109) + "…" : url, 12.0f, {0.55f, 0.75f, 1.0f, 1.0f})));
+                link_->addChild(wide(label(url.size() > 110 ? url.substr(0, 109) + "…" : url, textSize(TextRole::Body), ThemeRole::AccentText)));
             }
             XApplication::requestFrame();
         });
@@ -1186,27 +1196,27 @@ private:
                 showFiles();
             });
             away->setAccessibilityLabel(fbx::xkit::trf("Remove {0}", {draft_->files[i].name}));
-            files_col_->addChild(row({away, label(per::cut(draft_->files[i].name, 60) + "  (" + sizeText(draft_->files[i].data.size()) + ")", 12.0f, {0.80f, 0.80f, 0.80f, 1.0f})}));
+            files_col_->addChild(row({away, label(per::cut(draft_->files[i].name, 60) + "  (" + sizeText(draft_->files[i].data.size()) + ")", 12.0f, ThemeRole::Text)}));
         }
     }
 
     void showForm() {
         auto form = wide(column({}, 8.0f));
         form->setPadding(20.0f);
-        auto heading = label(fbx::xkit::tr("New Message"), 15.0f, {0.9f, 0.9f, 0.9f, 1.0f});
+        auto heading = label(fbx::xkit::tr("New Message"), textSize(TextRole::Subtitle), ThemeRole::Text);
         heading->setFontWeight(600);
-        draft_said_ = label("", 11.0f, kDim);
+        draft_said_ = label("", textSize(TextRole::Caption), kDim);
         form->addChild(row({heading, button(fbx::xkit::tr("Send") + " " ICON_SEND, kBlue, [this] { send(); }), button(fbx::xkit::tr("Discard"), kRed, [this] { discard(); }), wide(draft_said_)}, 10.0f));
 
         const auto field = [&](const char* name, std::string Draft::*which, bool people) {
             auto in = std::make_shared<TextInputWidget>((*draft_).*which);
-            in->setFontSize(13.0f);
+            in->setFontSize(textSize(TextRole::Body));
             in->setFixedSize(0.0f, 28.0f);
             in->setPadding(6.0f);
-            in->setBorderRadius(6.0f);
-            in->setBackgroundColor(Color{0.14f, 0.14f, 0.16f, 1.0f});
+            in->setBorderRadius(radius::control);
+            in->setBackgroundColor(ThemeRole::Background);
             in->setAccessibilityLabel(mailWord(name));
-            auto l = label(mailWord(name), 12.0f, kDim);
+            auto l = label(mailWord(name), textSize(TextRole::Body), kDim);
             l->setFixedSize(56.0f, 20.0f);
             form->addChild(row({l, wide(in)}));
             auto hints = row({}, 6.0f);
@@ -1240,9 +1250,9 @@ private:
 
         auto text = std::make_shared<MultilineTextInputWidget>(draft_->body);
         text->setPlaceholder(fbx::xkit::tr("Write your message…"));
-        text->setFontSize(13.0f);
+        text->setFontSize(textSize(TextRole::Body));
         text->setPadding(12.0f);
-        text->setBackgroundColor(Color{0.07f, 0.07f, 0.08f, 1.0f});
+        text->setBackgroundColor(ThemeRole::Background);
         text->setAccessibilityLabel(fbx::xkit::tr("Message"));
         text->setOnChanged([this](const std::string& v) {
             if (!draft_) return;
@@ -1337,7 +1347,7 @@ private:
         m.files = draft_->files;
         saveDraft();
         sending_ = true;
-        draft_said_->setColor({0.5f, 0.85f, 0.5f, 1.0f});
+        draft_said_->setColor(ThemeRole::Success);
         draft_said_->setText(fbx::xkit::tr("Sending…"));
         std::vector<Address> all = m.to;
         all.insert(all.end(), m.cc.begin(), m.cc.end());
