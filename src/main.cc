@@ -343,8 +343,7 @@ private:
             in->setFontSize(textSize(TextRole::Body));
             in->setFixedSize(0.0f, 28.0f);
             in->setPadding(6.0f);
-            in->setBorderRadius(radius::control);
-            in->setBackgroundColor(ThemeRole::Background);
+            in->setBorderRadius(radius::control);   // (its colour the toolkit's: it shows on the panel)
             in->setPasswordMode(secret);
             in->setAccessibilityLabel(fbx::xkit::tr(name));
             form->addChild(label(fbx::xkit::tr(name), textSize(TextRole::Caption), kDim));
