@@ -1,3 +1,4 @@
+#include "shared/aside.h"
 #include "session.h"
 #include "xkit/fetch.h"
 
@@ -175,7 +176,7 @@ struct Session::Shared {
 
 Session::Session(Account account) : shared_(std::make_shared<Shared>()) {
     shared_->account = std::move(account);
-    std::thread([s = shared_] { s->work(); }).detach();
+    fbx::aside([s = shared_] { s->work(); });
 }
 
 Session::~Session() {

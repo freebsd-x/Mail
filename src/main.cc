@@ -13,6 +13,7 @@
 // own folder is the one it can reach (store.cc). Everything here is on the UI thread; the
 // servers are talked to on each account's own.
 
+#include "shared/aside.h"
 #include "mime.h"
 #include "session.h"
 #include "store.h"
@@ -1350,11 +1351,11 @@ private:
         draft_said_->setText(fbx::xkit::tr("Sending…"));
         std::vector<Address> all = m.to;
         all.insert(all.end(), m.cc.begin(), m.cc.end());
-        std::thread([this, a, all, m = std::move(m), d = *draft_]() {
+        fbx::aside([this, a, all, m = std::move(m), d = *draft_]() {
             const std::string message = mail::write(m, std::time(nullptr), newId(a.email));
             const std::string error = mail::send(a, all, message);
             XApplication::post([this, a, d, message, error] { sent(a, d, message, error); });
-        }).detach();
+        });
     }
 
     void sent(const Account& a, const Draft& d, const std::string& message, const std::string& error) {
