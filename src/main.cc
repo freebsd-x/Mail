@@ -235,8 +235,9 @@ public:
         root->setBackgroundColor(ThemeRole::Background);
         XApplication::setOnFrame([this] { frame(); });
         XApplication::setOnCloseRequest([this] {
-            keepDraft();
-            XApplication::closeWindow();
+            if (keepDraft(false)) return XApplication::closeWindow();
+            Dialog::show("Close without saving?", any() ? "What you wrote last couldn't be saved. The disk may be full." : "What you've written will be gone.",
+                         {{"Keep open", nullptr, true}, {"Close anyway", [] { XApplication::closeWindow(); }, false}});
         });
         useAccount(accounts_.empty() ? -1 : 0);
         return root;
@@ -298,7 +299,7 @@ private:
         const std::string id = what.substr(5, bar - 5);
         for (size_t i = 0; i < accounts_.size(); ++i) {
             if (accounts_[i].id != id) continue;
-            keepDraft();
+            if (!keepDraft()) return;
             useAccount(static_cast<int>(i));
             wanted_ = static_cast<uint32_t>(per::intOr(std::string_view(what).substr(bar + 1), 0, UINT32_MAX, 0));
             openWanted();
@@ -319,7 +320,7 @@ private:
         else {
             std::vector<std::string> names;
             for (const Account& a : accounts_) names.push_back(a.email);
-            auto choose = std::make_shared<DropdownWidget>(names, i, [this](int to) { keepDraft(); useAccount(to); sync(); });
+            auto choose = std::make_shared<DropdownWidget>(names, i, [this](int to) { useAccount(keepDraft() ? to : account_); sync(); });
             choose->setAccessibilityLabel(fbx::xkit::tr("Account"));
             accounts_col_->addChild(choose);
         }
@@ -330,7 +331,8 @@ private:
 
     void editAccount(int which) {
         if (which >= static_cast<int>(accounts_.size())) return;
-        keepDraft();
+        // (Without an account there's nowhere to keep it yet: it stays, and is the new one's.)
+        if (any() && !keepDraft()) return;
         close();
         const bool is_new = which < 0;
         const Account old = is_new ? Account{} : accounts_[static_cast<size_t>(which)];
@@ -464,7 +466,7 @@ private:
         if (f.unseen > 0 && f.is != Folder::Is::Drafts && f.is != Folder::Is::Trash) r->addChild(label(std::to_string(f.unseen), textSize(TextRole::Caption), ThemeRole::AccentText));
         r->setFixedSize(0.0f, 30.0f);
         r->setPadding(6.0f);
-        auto b = std::make_shared<ButtonWidget>(r, [this, f] { keepDraft(); openFolder(f); sync(); });
+        auto b = std::make_shared<ButtonWidget>(r, [this, f] { if (!keepDraft()) return; openFolder(f); sync(); });
         b->setFixedSize(0.0f, 30.0f);
         b->setBorderRadius(radius::control);
         if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kClear);
@@ -773,7 +775,7 @@ private:
     void open(uint32_t uid) {
         Mail* m = find(uid);
         if (!m || !any()) return;
-        keepDraft();
+        if (!keepDraft()) return;
         open_uid_ = uid;
         message_.reset();
         reading_ = *m;
@@ -805,7 +807,7 @@ private:
 
     // A message from a file: shown, and in no folder.
     void showFile(std::string raw) {
-        keepDraft();
+        if (!keepDraft()) return;
         open_uid_ = 0;
         message_ = std::make_shared<Message>(mail::read(raw));
         Summary s;
@@ -1140,7 +1142,7 @@ private:
     }
 
     void write(Draft d) {
-        keepDraft();
+        if (!keepDraft()) return;
         draft_ = std::make_unique<Draft>(std::move(d));
         draft_changed_ = !draft_->files.empty();
         files_changed_ = draft_changed_;
@@ -1150,24 +1152,32 @@ private:
     }
 
     // What's written goes to the drafts and the form closes; nothing to do if none is open.
-    void keepDraft() {
-        if (!draft_) return;
-        saveDraft();
+    // False if it couldn't: it's nowhere else, so the form stays.
+    bool keepDraft(bool say = true) {
+        if (!draft_) return true;
+        if (!saveDraft()) {
+            if (say) Toast::show(any() ? "The draft couldn't be saved. Is the disk full?" : "Add an account first.", 5000);
+            return false;
+        }
         draft_.reset();
         showRight();
         if (folder_.is == Folder::Is::Drafts) showList();
+        return true;
     }
-    void saveDraft() {
-        if (!draft_ || !draft_changed_ || !any()) return;
+    bool saveDraft() {
+        if (!draft_ || !draft_changed_) return true;
+        if (!any()) return draft_->empty();
         draft_changed_ = false;
-        if (draft_->empty()) return store::remove(account(), draft_->id);
+        if (draft_->empty()) { store::remove(account(), draft_->id); return true; }
         draft_->changed = std::time(nullptr);
         const bool ok = store::save(account(), *draft_, files_changed_);
         if (ok) files_changed_ = false;
+        else { draft_changed_ = true; save_at_ = Clock::now() + std::chrono::seconds(5); }     // (and again)
         if (draft_said_) {
             draft_said_->setColor(ok ? kDim : kWrong);
             draft_said_->setText(ok ? fbx::xkit::trf("Draft saved  {0}", {clockText(draft_->changed)}) : fbx::xkit::tr("The draft couldn't be saved. Is the disk full?"));
         }
+        return ok;
     }
     void changed() {
         draft_changed_ = true;
