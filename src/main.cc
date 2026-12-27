@@ -247,6 +247,7 @@ public:
 
     void start(XBusClient& bus, const std::string& open) {
         XApplication::setTitle(fbx::xkit::tr("Mail"));
+        XApplication::setOnShortcut([this](const InputMessage& e) { return key(e); });
         // A mailto: link opened while this window runs.
         bus.OnBroadcast([this](const XBusMessage& m) {
             if (std::strcmp(m.service_name_, "com.freebsdx.Shell") != 0 || m.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
@@ -295,6 +296,26 @@ private:
     [[nodiscard]] Session& session() { return *sessions_[static_cast<size_t>(account_)]; }
 
     // "mail:<account>|<number>": that message in its inbox (no number: just the inbox).
+    // Ctrl+N: a new message; Ctrl+Enter sends the one being written; Delete: the message the
+    // keyboard is on in the list, or else the open one, to the Trash. (Not from a field, where
+    // it's a letter's, nor over a question.)
+    bool key(const InputMessage& e) {
+        constexpr int kN = 49, kEnter = 28, kPadEnter = 96, kDelete = 111;
+        if (e.type_ != InputEventType::KeyPress || e.value_b_ != 1 || Dialog::isOpen()) return false;
+        const uint32_t mods = e.modifiers_ & (1u | 2u | 4u | 8u);
+        if (mods == 2u && e.value_a_ == kN) { write(fresh()); return true; }
+        if (mods == 2u && (e.value_a_ == kEnter || e.value_a_ == kPadEnter) && draft_) { send(); return true; }
+        if (mods || e.value_a_ != kDelete || draft_ || folder_.is == Folder::Is::Trash || folder_.is == Folder::Is::Drafts) return false;
+        const auto at = XApplication::getFocusedElement();
+        const auto on = at ? at->sourceWidget() : nullptr;
+        if (std::dynamic_pointer_cast<TextInputWidget>(on)) return false;
+        uint32_t uid = open_uid_;
+        if (on && on->key().starts_with("mail:")) uid = static_cast<uint32_t>(std::strtoul(on->key().c_str() + 5, nullptr, 10));
+        if (!uid || !find(uid)) return false;
+        remove(uid);
+        return true;
+    }
+
     void openMail(const std::string& what) {
         const size_t bar = what.find('|');
         if (!what.starts_with("mail:") || bar == std::string::npos) return;
@@ -925,11 +946,11 @@ private:
             for (const Folder& f : folders_)
                 if (f.opens && f.name != folder_.name && f.is != Folder::Is::All && f.is != Folder::Is::Drafts)
                     places.push_back({nameOf(f), [this, f, uid = open_uid_] { if (uid == open_uid_) moveTo(uid, f.name, false, fbx::xkit::trf("Moved to {0}", {nameOf(f)})); }});
-            if (!places.empty()) buttons->addChild(button(fbx::xkit::tr("Move to…"), kGrey, [places] {
-                float x = 0, y = 0;
-                XApplication::cursorPosition(x, y);
-                Menu::showAt(x, y, places);
-            }));
+            if (!places.empty()) {
+                auto move = button(fbx::xkit::tr("Move to…"), kGrey, nullptr);
+                move->setOnPressed([places, here = std::weak_ptr(move)] { Menu::showBelow(here.lock(), places); });
+                buttons->addChild(move);
+            }
             if (folder_.is != Folder::Is::Trash) buttons->addChild(button(fbx::xkit::tr("Delete"), kRed, [this] { remove(open_uid_); }));
         }
         right_->addChild(buttons);
@@ -956,17 +977,14 @@ private:
         right_->addChild(body(text, message_ ? message_->links : std::vector<Link>{}));
     }
 
-    // In a text area, which wraps it and lets it be selected and copied. What's typed there is
-    // put back as it was. Where the caret is on a link, a line below says where that goes.
+    // In a text area, which wraps it and lets it be selected and copied, not changed. Where the caret is on a link, a line below says where that goes.
     std::shared_ptr<Widget> body(const std::string& text, const std::vector<Link>& links) {
         auto area = std::make_shared<MultilineTextInputWidget>(text);
         area->setFontSize(textSize(TextRole::Body));
         area->setPadding(12.0f);
         area->setBackgroundColor(ThemeRole::Background);
         area->setAccessibilityLabel(fbx::xkit::tr("Message"));
-        area->setOnChanged([text, shown = std::weak_ptr(area)](const std::string& now) {
-            if (auto w = shown.lock(); w && now != text) w->setText(text);
-        });
+        area->setReadOnly(true);
         if (!links.empty()) {
             // The links' pieces of each line, in the colour of a link. (The state is the line.)
             auto lines = std::make_shared<std::map<uint32_t, std::vector<TextSpan>>>();
