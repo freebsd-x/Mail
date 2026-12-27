@@ -190,6 +190,7 @@ public:
         auto compose = button(ICON_PENCIL "  " + fbx::xkit::tr("Compose"), kBlue, [this] { write(fresh()); });
         accounts_col_ = column({});
         folders_col_ = column({}, 2.0f);
+        folders_col_->setArrowKeys(true);
         folders_col_->setPadding(8.0f);
         auto folders = wide(std::make_shared<ScrollViewWidget>(folders_col_));
         auto top = column({compose});
@@ -219,6 +220,7 @@ public:
         auto search = column({search_});
         search->setPadding(8.0f);
         list_col_ = column({}, 1.0f);
+        list_col_->setArrowKeys(true);
         list_ = wide(std::make_shared<ScrollViewWidget>(list_col_));
         status_ = label("", textSize(TextRole::Caption), kDim);
         status_->setPadding(6.0f);
@@ -469,6 +471,8 @@ private:
         auto b = std::make_shared<ButtonWidget>(r, [this, f] { if (!keepDraft()) return; openFolder(f); sync(); });
         b->setFixedSize(0.0f, 30.0f);
         b->setBorderRadius(radius::control);
+        b->setKey("folder:" + f.name);
+        b->setChosen(here);
         if (here) b->setBackgroundColor(ThemeRole::AccentSubtle); else b->setBackgroundColor(kClear);
         b->setAccessibilityLabel(f.unseen > 0 ? fbx::xkit::trf("{0}, {1} unread", {nameOf(f), std::to_string(f.unseen)}) : nameOf(f));
         folders_col_->addChild(b);
@@ -718,7 +722,7 @@ private:
             m.date = d.changed;
             m.files = !d.files.empty();
             m.seen = true;
-            listRow(m, draft_ && draft_->id == d.id, d.to.empty() ? fbx::xkit::tr("Draft") : fbx::xkit::trf("Draft to {0}", {shownList(d.to)}), [this, d] {
+            listRow("draft:" + std::to_string(d.id), m, draft_ && draft_->id == d.id, d.to.empty() ? fbx::xkit::tr("Draft") : fbx::xkit::trf("Draft to {0}", {shownList(d.to)}), [this, d] {
                 Draft whole = d;
                 if (!store::loadFiles(account(), whole)) return Toast::show("This draft's files couldn't be read"), void();
                 write(std::move(whole));
@@ -727,7 +731,7 @@ private:
         showStatus();
         const bool outgoing = folder_.is == Folder::Is::Sent || folder_.is == Folder::Is::Drafts;
         for (const Mail& m : kept_.mails)
-            listRow(m, open_uid_ == m.uid, outgoing ? fbx::xkit::trf("To: {0}", {shownList(m.to)}) : senderOf(m), [this, uid = m.uid] { open(uid); });
+            listRow("mail:" + std::to_string(m.uid), m, open_uid_ == m.uid, outgoing ? fbx::xkit::trf("To: {0}", {shownList(m.to)}) : senderOf(m), [this, uid = m.uid] { open(uid); });
         if (kept_.mails.empty() && drafts_.empty() && any()) {
             auto none = label(fbx::xkit::tr(busy_ && !uids_known_ ? "Syncing…" : !query_.empty() ? "Nothing found" : "No messages"), 12.0f, kDim);
             none->setPadding(14.0f);
@@ -739,7 +743,7 @@ private:
         for (const Address& a : addresses(list)) out += (out.empty() ? "" : ", ") + a.shown();
         return out.empty() ? list : out;
     }
-    void listRow(const Mail& m, bool here, const std::string& who, std::function<void()> then) {
+    void listRow(const std::string& key, const Mail& m, bool here, const std::string& who, std::function<void()> then) {
         auto dot = column({});
         dot->setFixedSize(6.0f, 6.0f);
         dot->setBorderRadius(radius::pill(6.0f));
@@ -754,6 +758,8 @@ private:
         r->setFixedSize(0.0f, 56.0f);
         r->setPadding(10.0f);
         auto b = std::make_shared<ButtonWidget>(r, std::move(then));
+        b->setKey(key);                                // (still it when it's read now, or synced)
+        b->setChosen(here);
         b->setBackgroundColor(here ? ThemeRole::AccentSubtle : !m.seen ? ThemeRole::SurfaceRaised : ThemeRole::Surface);
         b->setAccessibilityLabel(fbx::xkit::trf(m.seen ? "{0}, {1}, {2}" : "Unread, {0}, {1}, {2}", {who, subjectOf(m), shortDate(m.date)}));
         list_col_->addChild(b);
