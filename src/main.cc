@@ -248,6 +248,7 @@ public:
     void start(XBusClient& bus, const std::string& open) {
         XApplication::setTitle(fbx::xkit::tr("Mail"));
         XApplication::setOnShortcut([this](const InputMessage& e) { return key(e); });
+        XApplication::setOnEscape([this] { return back(); });
         // A mailto: link opened while this window runs.
         bus.OnBroadcast([this](const XBusMessage& m) {
             if (std::strcmp(m.service_name_, "com.freebsdx.Shell") != 0 || m.opcode_ != static_cast<uint32_t>(ShellOpcode::LaunchWithFile)) return;
@@ -294,6 +295,31 @@ private:
     [[nodiscard]] bool any() const { return account_ >= 0 && account_ < static_cast<int>(accounts_.size()); }
     [[nodiscard]] const Account& account() const { return accounts_[static_cast<size_t>(account_)]; }
     [[nodiscard]] Session& session() { return *sessions_[static_cast<size_t>(account_)]; }
+
+    // Esc: out of what's on the right, and the keyboard goes back to the list. What was being
+    // written stays in the drafts; an account's form asks first if something was typed in it.
+    bool back() {
+        const auto to_list = [this] { XApplication::setTabNext(list_col_); };
+        if (account_typed_) {
+            const auto away = [this, to_list] { showRight(); to_list(); };
+            if (account_typed_()) Dialog::confirm("Discard your changes?", "What you've written will be gone.", "Discard", away);
+            else away();
+            return true;
+        }
+        if (draft_) {
+            if (sending_) return false;
+            const bool something = !draft_->empty();
+            if (!keepDraft()) return true;                   // (said why; the form stays)
+            if (something) Toast::show("Kept in Drafts");
+            to_list();
+            return true;
+        }
+        if (open_uid_ || message_) { close(); showList(); to_list(); return true; }
+        if (query_.empty()) return false;
+        search_->setText("");
+        find("");
+        return true;
+    }
 
     // "mail:<account>|<number>": that message in its inbox (no number: just the inbox).
     // Ctrl+N: a new message; Ctrl+Enter sends the one being written; Delete: the message the
@@ -363,7 +389,7 @@ private:
         form->setPadding(28.0f);
         form->addChild(label(is_new ? "Add Email Account" : "Account Settings", textSize(TextRole::Subtitle), ThemeRole::Text));
         form->addChild(std::make_shared<Spacer>(0, 6));
-        const auto field = [&form](const char* name, const std::string& value, const char* hint, bool secret = false) {
+        const auto field = [this, &form](const char* name, const std::string& value, const char* hint, bool secret = false) {
             auto in = std::make_shared<TextInputWidget>(value);
             in->setPlaceholder(fbx::xkit::tr(hint));
             in->setFontSize(textSize(TextRole::Body));
@@ -372,6 +398,7 @@ private:
             in->setBorderRadius(radius::control);   // (its colour the toolkit's: it shows on the panel)
             in->setPasswordMode(secret);
             in->setAccessibilityLabel(fbx::xkit::tr(name));
+            in->setOnSubmit([this](const std::string&) { if (const auto save = account_save_) save(); });   // (a copy: saving closes the form)
             form->addChild(label(fbx::xkit::tr(name), textSize(TextRole::Caption), kDim));
             form->addChild(in);
             return in;
@@ -395,7 +422,7 @@ private:
                 }
         });
         auto wrong = label("", textSize(TextRole::Body), kWrong);
-        auto buttons = row({button(is_new ? "Add Account" : "Save", kBlue, [=, this] {
+        const auto save = [=, this] {
             Account a = old;
             a.display_name = name->text();
             a.email = trimmed(email->text());
@@ -426,7 +453,15 @@ private:
             useAccount(static_cast<int>(i));
             look();
             sync();
-        }), button(fbx::xkit::tr("Cancel"), kGrey, [this] { showRight(); })});
+        };
+        account_save_ = save;
+        account_typed_ = [fields = std::vector<std::shared_ptr<TextInputWidget>>{name, email, password, imap, imap_port, smtp, smtp_port, user},
+                          was = std::vector<std::string>{name->text(), email->text(), password->text(), imap->text(), imap_port->text(),
+                                                         smtp->text(), smtp_port->text(), user->text()}] {
+            for (size_t i = 0; i < fields.size(); ++i) if (fields[i]->text() != was[i]) return true;
+            return false;
+        };
+        auto buttons = row({button(is_new ? "Add Account" : "Save", kBlue, save), button(fbx::xkit::tr("Cancel"), kGrey, [this] { showRight(); })});
         if (!is_new)
             buttons->addChild(button(fbx::xkit::tr("Remove"), kRed, [=, this] {
                 Dialog::confirm("Remove this account?", fbx::xkit::trf("{0} and its drafts are taken off this computer. Its mail stays on the server.", {old.email}), "Remove", [=, this] {
@@ -908,6 +943,8 @@ private:
 
     void showRight() {
         right_->clearChildren();
+        account_save_ = nullptr;
+        account_typed_ = nullptr;
         link_ = nullptr;
         if (draft_) return showForm();
         if (!message_ && !open_uid_) {
@@ -1264,8 +1301,8 @@ private:
             return in;
         };
         auto to = field("To", &Draft::to, true);
-        field("Cc", &Draft::cc, true);
-        field("Subject", &Draft::subject, false);
+        auto cc = field("Cc", &Draft::cc, true);
+        auto subject = field("Subject", &Draft::subject, false);
 
         form->addChild(row({button(fbx::xkit::tr("Attach…"), kGrey, [this] {
             auto* bus = XApplication::getBus();
@@ -1295,6 +1332,13 @@ private:
             changed();
         });
         (draft_->to.empty() ? to->setAutofocus(true) : text->setAutofocus(true));
+        // Enter goes on to the next field, past the names offered, and then to the message.
+        const auto on_to = [](const std::shared_ptr<Widget>& next) {
+            return [weak = std::weak_ptr(next)](const std::string&) { if (const auto w = weak.lock()) XApplication::focusWidget(w); };
+        };
+        to->setOnSubmit(on_to(cc));
+        cc->setOnSubmit(on_to(subject));
+        subject->setOnSubmit(on_to(text));
         // An answer goes above what it answers.
         start_.reset();
         if (draft_->body.starts_with("\n\n")) {
@@ -1474,6 +1518,8 @@ private:
     std::unique_ptr<Draft> draft_;         // being written
     bool draft_changed_ = false, files_changed_ = false, sending_ = false;
     uint64_t suggest_ = 0;
+    std::function<void()> account_save_;   // an account's form is open: Enter in it,
+    std::function<bool()> account_typed_;  // and whether something was typed there
 
     uint32_t wanted_ = 0;                  // a message to open once the list has it
     std::shared_ptr<FlexColumn> accounts_col_, folders_col_, list_col_, right_, files_col_;
