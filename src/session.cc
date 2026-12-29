@@ -1,4 +1,5 @@
 #include "shared/aside.h"
+#include "shared/idn.h"
 #include "session.h"
 #include "xkit/fetch.h"
 
@@ -48,7 +49,7 @@ struct Connection {
     static int already(void*, curl_socket_t, curlsocktype) { return CURL_SOCKOPT_ALREADY_CONNECTED; }
 
     bool begin(const std::string& scheme, const std::string& to, uint16_t at, const Account& a) {
-        host = to;
+        host = fbx::shared::idn::toAscii(to).value_or(to);   // (a server name in Korean, as its certificate has it)
         port = at;
         curl = curl_easy_init();
         if (!curl) return false;
