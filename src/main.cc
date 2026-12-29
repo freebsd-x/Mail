@@ -1069,7 +1069,8 @@ private:
             link_->clearChildren();
             if (url.empty()) link_->setBackgroundColor(kClear); else link_->setBackgroundColor(ThemeRole::Surface);
             if (!url.empty()) {
-                link_->addChild(button(fbx::xkit::tr(url.starts_with("mailto:") ? "Write" : "Open"), kBlue, [this, url] { follow(url); }));
+                const bool to_write = url.starts_with("mailto:");
+                link_->addChild(button(fbx::xkit::tr(to_write ? "Write" : "Open"), kBlue, [this, url] { follow(url); }));
                 link_->addChild(wide(label(url.size() > 110 ? url.substr(0, 109) + "…" : url, textSize(TextRole::Body), ThemeRole::AccentText)));
             }
             XApplication::requestFrame();
