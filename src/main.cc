@@ -1370,7 +1370,7 @@ private:
                 const ContactEntry& e = p.entry_;
                 const auto str = [](const auto& field) { return std::string(field, ::strnlen(field, sizeof(field))); };
                 if (asked != suggest_ || !p.valid_ || !e.email_[0]) return;
-                const Address a{trimmed(str(e.first_name_) + " " + str(e.last_name_)), str(e.email_)};
+                const Address a{trimmed(fbx::shared::personal::fullName(str(e.first_name_), str(e.last_name_))), str(e.email_)};
                 hints->addChild(button(per::cut(a.shown(), 24), kGrey, [hints, in, whole = before + a.text() + ", "] {
                     in->setText(whole);
                     if (in->onChange()) in->onChange()(whole);
