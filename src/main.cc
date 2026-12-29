@@ -132,7 +132,7 @@ std::string shortDate(std::time_t t) {
 }
 std::string sizeText(size_t n) {
     char b[32];
-    if (n < 1024) return std::to_string(n) + " bytes";
+    if (n < 1024) return fbx::xkit::trf(n == 1 ? "{0} byte" : "{0} bytes", {std::to_string(n)});
     std::snprintf(b, sizeof(b), n < 1024 * 1024 ? "%.0f KB" : "%.1f MB", static_cast<double>(n) / (n < 1024 * 1024 ? 1024.0 : 1048576.0));
     return b;
 }
