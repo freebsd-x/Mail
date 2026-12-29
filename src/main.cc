@@ -22,6 +22,7 @@
 #include "shared/personal_data.h"
 #include "shared/protocol.h"
 #include "xkit/application.h"
+#include "xkit/clock_text.h"
 #include "xkit/translator.h"
 #include "xkit/dialog.h"
 #include "xkit/local_time.h"
@@ -105,17 +106,14 @@ std::tm local(std::time_t t) {
 constexpr const char* kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 std::string clockText(std::time_t t) {
     const std::tm tm = local(t);
-    if (fbx::xkit::korean()) return fbx::xkit::localTime(tm, "%H:%M", fbx::xkit::kClock, true);
-    char b[8];
-    std::snprintf(b, sizeof(b), "%02d:%02d", tm.tm_hour, tm.tm_min);
-    return b;
+    return fbx::xkit::clockText(tm.tm_hour * 60 + tm.tm_min, XApplication::hour12());
 }
 std::string longDate(std::time_t t) {
     const std::tm tm = local(t);
-    if (t && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kShortDay | fbx::xkit::kClock, true);
+    if (t && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kShortDay | fbx::xkit::kClock, XApplication::hour12());
     return t ? std::string(kMonths[tm.tm_mon]) + " " + std::to_string(tm.tm_mday) + ", " + std::to_string(tm.tm_year + 1900) + "  " + clockText(t) : "";
 }
-// "14:05" today, "Nov 5" this year, "2024-11-05" before.
+// "14:05" (or "2:05 PM") today, "Nov 5" this year, "2024-11-05" before.
 std::string shortDate(std::time_t t) {
     if (!t) return "";
     const std::tm tm = local(t), now = local(std::time(nullptr));
