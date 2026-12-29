@@ -387,7 +387,7 @@ private:
         const Account old = is_new ? Account{} : accounts_[static_cast<size_t>(which)];
         auto form = column({}, 6.0f);
         form->setPadding(28.0f);
-        form->addChild(label(is_new ? "Add Email Account" : "Account Settings", textSize(TextRole::Subtitle), ThemeRole::Text));
+        form->addChild(label(fbx::xkit::tr(is_new ? "Add Email Account" : "Account Settings"), textSize(TextRole::Subtitle), ThemeRole::Text));
         form->addChild(std::make_shared<Spacer>(0, 6));
         const auto field = [this, &form](const char* name, const std::string& value, const char* hint, bool secret = false) {
             auto in = std::make_shared<TextInputWidget>(value);
@@ -461,7 +461,7 @@ private:
             for (size_t i = 0; i < fields.size(); ++i) if (fields[i]->text() != was[i]) return true;
             return false;
         };
-        auto buttons = row({button(is_new ? "Add Account" : "Save", kBlue, save), button(fbx::xkit::tr("Cancel"), kGrey, [this] { showRight(); })});
+        auto buttons = row({button(fbx::xkit::tr(is_new ? "Add Account" : "Save"), kBlue, save), button(fbx::xkit::tr("Cancel"), kGrey, [this] { showRight(); })});
         if (!is_new)
             buttons->addChild(button(fbx::xkit::tr("Remove"), kRed, [=, this] {
                 Dialog::confirm("Remove this account?", fbx::xkit::trf("{0} and its drafts are taken off this computer. Its mail stays on the server.", {old.email}), "Remove", [=, this] {

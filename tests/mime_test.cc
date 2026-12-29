@@ -119,6 +119,23 @@ TEST(Mime, WrittenAndReadBack) {
     EXPECT_NE(newId("a@x"), newId("a@x"));
 }
 
+TEST(Mime, AsOtherProgramsSendIt) {
+    EXPECT_EQ(dateOf("Wed, 4 Nov 2026 08:00:00 -0800 (GMT-08:00)"), 1793808000);     // (was 16 hours off)
+    EXPECT_EQ(dateOf("Thu, 5 Nov 2026 01:00:00 +0900 (GMT+09:00)"), 1793808000);
+    EXPECT_EQ(dateOf("4-Nov-2026 16:00:00 +0000"), 1793808000);
+    // A head that isn't ended hides nothing after it.
+    EXPECT_EQ(html("<html><head><title>x</title><style>p{}</style><body><p>Hello</body></html>"), "Hello");
+    EXPECT_EQ(html("<head><meta charset=utf-8><title>x</title></head><body>Hello"), "Hello");
+    EXPECT_EQ(html("<div style='display:none'><body>no</div>yes"), "yes");
+    // Korean right after an address isn't of it; a page's own name is.
+    const auto link = [](const char* text) { const auto m = read(std::string("Content-Type: text/plain; charset=utf-8\r\n\r\n") + text); return m.links.empty() ? "" : m.links[0].url; };
+    EXPECT_EQ(link("https://example.com입니다"), "https://example.com");
+    EXPECT_EQ(link("https://example.com/a?b=1"), "https://example.com/a?b=1");
+    EXPECT_EQ(link("https://example.com/위키"), "https://example.com/위키");
+    EXPECT_EQ(link("https://한글.한국/a"), "https://한글.한국/a");
+    for (const char* set : {"ksc5601", "MS949", "ks_c_5601"}) EXPECT_EQ(toUtf8("\xbe\xc8\xb3\xe7", set), "안녕") << set;
+}
+
 TEST(Mime, FolderNames) {
     EXPECT_EQ(fromModifiedUtf7("[Gmail]/&yATMtLz0rQDVaA-"), "[Gmail]/전체보관함");
     EXPECT_EQ(toModifiedUtf7("[Gmail]/전체보관함"), "[Gmail]/&yATMtLz0rQDVaA-");

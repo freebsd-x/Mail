@@ -64,6 +64,8 @@ std::mutex g_encodings_mutex;
 bool g_loaded = false;
 Encoding g_encodings[] = {
     {"euc-kr", "CP949", {}}, {"ks_c_5601-1987", "CP949", {}}, {"cp949", "CP949", {}}, {"uhc", "CP949", {}}, {"windows-949", "CP949", {}},
+    {"ksc5601", "CP949", {}}, {"ks_c_5601", "CP949", {}}, {"ksc_5601", "CP949", {}}, {"ms949", "CP949", {}}, {"x-windows-949", "CP949", {}}, {"cseuckr", "CP949", {}},
+    {"x-sjis", "CP932", {}}, {"cp932", "CP932", {}}, {"latin1", "WINDOWS-1252", {}}, {"cp1252", "WINDOWS-1252", {}},
     {"iso-2022-kr", "ISO-2022-KR", {}}, {"iso-2022-jp", "ISO-2022-JP", {}}, {"shift_jis", "CP932", {}}, {"windows-31j", "CP932", {}}, {"euc-jp", "EUC-JP", {}},
     {"gb2312", "GB18030", {}}, {"gbk", "GB18030", {}}, {"gb18030", "GB18030", {}}, {"big5", "BIG5", {}}, {"koi8-r", "KOI8-R", {}}, {"tis-620", "TIS-620", {}},
     {"iso-8859-1", "WINDOWS-1252", {}}, {"windows-1252", "WINDOWS-1252", {}}, {"iso-8859-2", "ISO-8859-2", {}}, {"iso-8859-5", "ISO-8859-5", {}},
@@ -277,7 +279,7 @@ bool plausible(const Address& a) {
 }
 
 std::time_t dateOf(const std::string& header) {
-    std::string s;
+    std::string s;                                          // (without what's in brackets: "(GMT-08:00)")
     int depth = 0;
     for (const char c : header) {                           // (without "(GMT-08:00)" and the like)
         if (c == '(') ++depth;
@@ -483,7 +485,15 @@ void findLinks(const std::string& text, std::vector<Link>& links) {
         const size_t lead = rest.starts_with("https://") ? 8 : rest.starts_with("http://") ? 7 : 0;
         if (!lead || (at && std::isalnum(static_cast<unsigned char>(text[at - 1])))) { at += 4; continue; }
         size_t n = lead;
-        while (n < rest.size() && static_cast<unsigned char>(rest[n]) > 0x20 && rest[n] != 0x7F && !std::strchr("<>\"", rest[n])) ++n;
+        // (In Korean a word goes on right after the address, "example.com입니다": a server's
+        // name in our letters ends there. Later on it may be a page's own name.)
+        bool dot = false, server = true;
+        while (n < rest.size() && static_cast<unsigned char>(rest[n]) > 0x20 && rest[n] != 0x7F && !std::strchr("<>\"", rest[n])) {
+            if (std::strchr("/?#", rest[n])) server = false;
+            if (server && dot && static_cast<unsigned char>(rest[n]) >= 0x80 && std::isalnum(static_cast<unsigned char>(rest[n - 1]))) break;
+            dot |= rest[n] == '.';
+            ++n;
+        }
         while (n > lead && (std::strchr(".,;:!?'*", rest[n - 1]) || (rest[n - 1] == ')' && rest.substr(0, n).find('(') == std::string_view::npos) || rest[n - 1] == ']')) --n;
         if (n > lead) links.push_back({at, at + n, std::string(rest.substr(0, n))});
         at += n;
@@ -679,7 +689,8 @@ std::string textOfHtml(std::string_view html, std::vector<Link>& links) {
         if (!hidden.empty()) {
             if (name == hidden) hidden_depth += closes ? -1 : 1;
             if (hidden_depth <= 0) hidden.clear();
-            continue;
+            if (hidden != "head" || name != "body") continue;
+            hidden.clear();                                  // (the head's end may be left out)
         }
         static constexpr const char* kEmpty[] = {"img", "br", "hr", "input", "meta", "link", "area", "col", "wbr", "source", "base"};
         const bool empty = std::any_of(std::begin(kEmpty), std::end(kEmpty), [&](const char* e) { return name == e; });
