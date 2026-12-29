@@ -65,11 +65,6 @@ constexpr ThemeRole kBlue = ThemeRole::AccentFill, kGrey = ThemeRole::SurfaceRai
                     kDim = ThemeRole::TextSecondary, kWrong = ThemeRole::Danger;
 constexpr Color kClear = kTransparent;
 
-std::shared_ptr<TextWidget> label(const std::string& text, float size, Color color) {
-    auto t = std::make_shared<TextWidget>(text, size);
-    t->setColor(color);
-    return t;
-}
 std::shared_ptr<TextWidget> label(const std::string& text, float size, ThemeRole role) {
     auto t = std::make_shared<TextWidget>(text, size);
     t->setColor(role);
@@ -237,7 +232,13 @@ public:
         root->setBackgroundColor(ThemeRole::Background);
         XApplication::setOnFrame([this] { frame(); });
         XApplication::setOnCloseRequest([this] {
-            if (keepDraft(false)) return XApplication::closeWindow();
+            if (keepDraft(false)) {
+                // Sent or deleted a moment ago: it's over once the server has heard. (Closed
+                // once more, it's closed.)
+                if (!undone_ || std::exchange(closing_, true)) return XApplication::closeWindow();
+                Toast::show("The mail server is being told. Mail closes then; close it again to close it now.", 60000);
+                return;
+            }
             Dialog::show("Close without saving?", any() ? "What you wrote last couldn't be saved. The disk may be full." : "What you've written will be gone.",
                          {{"Keep open", nullptr, true}, {"Close anyway", [] { XApplication::closeWindow(); }, false}});
         });
@@ -450,6 +451,7 @@ private:
             const size_t i = is_new ? accounts_.size() - 1 : static_cast<size_t>(which);
             if (is_new) sessions_.emplace_back();
             sessions_[i] = std::make_unique<Session>(a);
+            undone_ = 0;                                     // (what was asked of the one before is dropped)
             useAccount(static_cast<int>(i));
             look();
             sync();
@@ -468,6 +470,7 @@ private:
                     for (const Draft& d : store::drafts(old)) store::remove(old, d.id);
                     accounts_.erase(accounts_.begin() + which);
                     sessions_.erase(sessions_.begin() + which);
+                    undone_ = 0;
                     looked_.erase(old.id);
                     (void)store::save(accounts_);
                     useAccount(accounts_.empty() ? -1 : 0);
@@ -585,7 +588,10 @@ private:
                 uint32_t validity = 0;
                 if (!imap->select(name, validity) || !imap->search(query, uids)) error = imap->error();
                 else {
-                    if (validity != have.validity) have = {validity, {}};       // (its numbers start again)
+                    if (validity != have.validity) {                             // (its numbers start again)
+                        store::forgetAll(a, name);
+                        have = {validity, {}};
+                    }
                     if (!newest(*imap, uids, most, have.mails)) error = imap->error();
                     else if (query.empty()) store::keep(a, name, have);
                 }
@@ -804,12 +810,12 @@ private:
         dot->setFixedSize(6.0f, 6.0f);
         dot->setBorderRadius(radius::pill(6.0f));
         if (m.seen) dot->setBackgroundColor(kClear); else dot->setBackgroundColor(ThemeRole::Accent);
-        auto from = label(per::cut(who, 28), textSize(TextRole::Body), {1.0f, 1.0f, 1.0f, m.seen ? 0.75f : 1.0f});
+        auto from = label(per::cut(who, 28), textSize(TextRole::Body), m.seen ? ThemeRole::TextSecondary : ThemeRole::Text);
         from->setFontWeight(m.seen ? 400 : 600);
         auto text = wide(column({from, label(per::cut(subjectOf(m), 36), 11.0f, kDim)}, 3.0f));
         auto side = std::make_shared<FlexColumn>(Widgets{label(shortDate(m.date), textSize(TextRole::Caption), kDim)});
         side->setCrossAxisAlignment(CrossAxisAlignment::End);
-        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? ICON_REPLY " " : "") + (m.files ? "file" : ""), textSize(TextRole::Caption), kDim));
+        if (m.files || m.answered) side->addChild(label(std::string(m.answered ? ICON_REPLY " " : "") + (m.files ? fbx::xkit::tr("file") : ""), textSize(TextRole::Caption), kDim));
         auto r = row({dot, text, side});
         r->setFixedSize(0.0f, 56.0f);
         r->setPadding(10.0f);
@@ -893,12 +899,14 @@ private:
     // Something done to the folder that's open; a failure is said, and the list read again.
     void act(std::function<bool(Imap&)> what, std::function<void()> then = {}) {
         busy(+1);
+        ++undone_;
         session().runFirst([this, what = std::move(what), then = std::move(then), name = folder_.name](Imap* imap, const std::string& why) {
             std::string error = why;
             uint32_t validity = 0;
             if (imap && (!imap->select(name, validity) || !what(*imap))) error = imap->error();
             XApplication::post([this, error, then] {
                 busy(-1);
+                done(error.empty());
                 if (error.empty()) { if (then) then(); return; }
                 read_.clear();
                 gone_.clear();
@@ -906,6 +914,14 @@ private:
                 sync();
             });
         });
+    }
+
+    // One thing less that would be lost with the window. If it went wrong, the window that was
+    // to close stays, and says so.
+    void done(bool well) {
+        undone_ = std::max(0, undone_ - 1);
+        if (!well) closing_ = false;
+        else if (closing_ && !undone_) XApplication::closeWindow();
     }
 
     void moveTo(uint32_t uid, const std::string& to, bool create, const std::string& said) {
@@ -1053,7 +1069,7 @@ private:
             link_->clearChildren();
             if (url.empty()) link_->setBackgroundColor(kClear); else link_->setBackgroundColor(ThemeRole::Surface);
             if (!url.empty()) {
-                link_->addChild(button(url.starts_with("mailto:") ? "Write" : "Open", kBlue, [this, url] { follow(url); }));
+                link_->addChild(button(fbx::xkit::tr(url.starts_with("mailto:") ? "Write" : "Open"), kBlue, [this, url] { follow(url); }));
                 link_->addChild(wide(label(url.size() > 110 ? url.substr(0, 109) + "…" : url, textSize(TextRole::Body), ThemeRole::AccentText)));
             }
             XApplication::requestFrame();
@@ -1425,6 +1441,7 @@ private:
         m.files = draft_->files;
         saveDraft();
         sending_ = true;
+        ++undone_;                                            // (till its copy is in Sent)
         draft_said_->setColor(ThemeRole::Success);
         draft_said_->setText(fbx::xkit::tr("Sending…"));
         std::vector<Address> all = m.to;
@@ -1439,6 +1456,7 @@ private:
     void sent(const Account& a, const Draft& d, const std::string& message, const std::string& error) {
         const bool here = draft_ && draft_->id == d.id;
         if (!error.empty()) {
+            done(false);
             // (Its draft was saved before.)
             if (here) {
                 sending_ = false;
@@ -1457,7 +1475,7 @@ private:
         Toast::show("The message was sent");
         size_t i = 0;
         while (i < accounts_.size() && accounts_[i].id != a.id) ++i;
-        if (i == accounts_.size()) return;
+        if (i == accounts_.size()) return done(true);
         // A copy in Sent (Gmail puts one there itself), and a mark on what it answers.
         const bool keeps = lowered(a.smtp_host).ends_with("gmail.com");
         sessions_[i]->run([this, message, d, keeps](Imap* imap, const std::string& why) {
@@ -1479,6 +1497,7 @@ private:
                 if (d.server_uid && !drafts.empty() && !trash.empty() && imap->select(drafts, validity)) (void)imap->move({d.server_uid}, trash);
             }
             XApplication::post([this, error] {
+                done(error.empty());
                 if (!error.empty()) Toast::show(fbx::xkit::trf("It was sent, but no copy could be put in Sent: {0}", {fbx::xkit::tr(error)}), 8000);
                 if (!draft_) sync();
             });
@@ -1506,7 +1525,8 @@ private:
     Kept kept_;                            // those in the list
     std::set<uint32_t> read_, gone_;       // done here, and maybe not yet there
     std::vector<Draft> drafts_;
-    int busy_ = 0;
+    int busy_ = 0, undone_ = 0;            // what's asked of the servers; of that, what must not be lost
+    bool closing_ = false;                 // the window goes once nothing is undone
     std::string error_, load_error_, link_shown_;
     std::map<std::string, uint32_t> looked_;                  // account → the newest there was
     Clock::time_point look_at_ = Clock::time_point::max(), save_at_{};

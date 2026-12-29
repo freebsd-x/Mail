@@ -60,6 +60,8 @@ Kept folder(const Account& a, const std::string& name);
 void keep(const Account& a, const std::string& name, const Kept& k);
 bool message(const Account& a, const std::string& folder, uint32_t uid, std::string& raw);
 void keepMessage(const Account& a, const std::string& folder, uint32_t uid, const std::string& raw);
+// All that was read in the folder: its numbers start again, and are other messages' now.
+void forgetAll(const Account& a, const std::string& folder);
 void forget(const Account& a, const std::string& folder, uint32_t uid);
 
 std::vector<Draft> drafts(const Account& a);         // newest first, without their files' contents

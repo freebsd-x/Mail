@@ -175,6 +175,11 @@ void keepMessage(const Account& a, const std::string& folder, uint32_t uid, cons
 }
 void forget(const Account& a, const std::string& folder, uint32_t uid) { (void)::unlinkat(g_root, fileOf(a, folder, uid).c_str(), 0); }
 
+void forgetAll(const Account& a, const std::string& folder) {
+    for (const std::string& name : list(place(a, folder)))
+        if (name.ends_with(".eml")) (void)::unlinkat(g_root, (place(a, folder) + "/" + name).c_str(), 0);
+}
+
 // ── Drafts: "<id>.draft", and "<id>.<n>.file" for each file ──────────────────
 
 static std::string draftAt(const Account& a, uint64_t id) { return a.id + "/drafts/" + std::to_string(id); }
