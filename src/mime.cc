@@ -279,13 +279,14 @@ bool plausible(const Address& a) {
 std::time_t dateOf(const std::string& header) {
     std::string s;
     int depth = 0;
-    for (const char c : header) {
+    for (const char c : header) {                           // (without "(GMT-08:00)" and the like)
         if (c == '(') ++depth;
         else if (c == ')') depth -= depth > 0;
-        else if (!depth) s += c == ',' || c == '-' ? ' ' : c;
+        else if (!depth) s += c;
     }
-    // (a zone of "-0900" has just lost its sign: take that from where it was)
-    const bool west = header.rfind('-') != std::string::npos && header.rfind('-') > header.rfind(':');
+    // (a zone of "-0900" is about to lose its sign)
+    const bool west = s.rfind('-') != std::string::npos && s.rfind('-') > s.rfind(':');
+    for (char& c : s) if (c == ',' || c == '-') c = ' ';
     char mon[4] = {}, zone[8] = {}, weekday[12] = {};
     int d = 0, y = 0, h = 0, m = 0, sec = 0;
     const char* p = s.c_str();

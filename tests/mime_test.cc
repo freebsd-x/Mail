@@ -30,6 +30,8 @@ TEST(Mime, Addresses) {
 TEST(Mime, Dates) {
     EXPECT_EQ(dateOf("Thu, 5 Nov 2026 01:00:00 +0900"), 1793808000);
     EXPECT_EQ(dateOf("Wed, 4 Nov 2026 08:00:00 -0800 (PST)"), 1793808000);
+    EXPECT_EQ(dateOf("Wed, 4 Nov 2026 08:00:00 -0800 (GMT-08:00)"), 1793808000);
+    EXPECT_EQ(dateOf("Thu, 5 Nov 2026 01:00:00 +0900 (not GMT-9)"), 1793808000);
     EXPECT_EQ(dateOf("4 Nov 2026 16:00 GMT"), 1793808000);
     EXPECT_EQ(dateOf("Wed, 04 Nov 26 16:00:00 UT"), 1793808000);
     EXPECT_EQ(dateOf("yesterday"), 0);
