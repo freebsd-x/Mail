@@ -267,7 +267,9 @@ public:
             const auto fd = XApplication::takeDroppedFile();
             std::string data;
             if (draft_) {                                     // while writing, a file goes along
-                if (fd && readAllFd(fd.get(), data, kMostFiles)) attach(path.substr(path.find_last_of('/') + 1), std::move(data));
+                if (!fd) return pickToAttach(path.substr(0, path.find_last_of('/')));
+                if (!readAllFd(fd.get(), data, kMostFiles)) return Toast::show("That file couldn't be attached: it may be over 25 MB"), void();
+                attach(path.substr(path.find_last_of('/') + 1), std::move(data));
                 return;
             }
             if (path.size() < 4 || ::strcasecmp(path.c_str() + path.size() - 4, ".eml") != 0) return;
@@ -450,7 +452,7 @@ private:
             const size_t i = is_new ? accounts_.size() - 1 : static_cast<size_t>(which);
             if (is_new) sessions_.emplace_back();
             sessions_[i] = std::make_unique<Session>(a);
-            undone_ = 0;                                     // (what was asked of the one before is dropped)
+            sessionsChanged();
             useAccount(static_cast<int>(i));
             look();
             sync();
@@ -469,7 +471,7 @@ private:
                     for (const Draft& d : store::drafts(old)) store::remove(old, d.id);
                     accounts_.erase(accounts_.begin() + which);
                     sessions_.erase(sessions_.begin() + which);
-                    undone_ = 0;
+                    sessionsChanged();
                     looked_.erase(old.id);
                     (void)store::save(accounts_);
                     useAccount(accounts_.empty() ? -1 : 0);
@@ -577,7 +579,7 @@ private:
         const std::string name = folder_.name, query = query_;
         Kept have = kept_;
         const size_t most = std::max(kPage, have.mails.size());
-        busy(+1);
+        const uint64_t of = begin();
         session().run([=, this, have = std::move(have)](Imap* imap, const std::string& why) mutable {
             std::string error = why;
             std::vector<Folder> folders;
@@ -596,8 +598,8 @@ private:
                 }
             }
             XApplication::post([=, this, folders = std::move(folders), uids = std::move(uids), have = std::move(have)]() mutable {
-                busy(-1);
-                const bool same = any() && account().id == a.id;
+                end(of);
+                const bool same = of == sessions_of_ && any() && account().id == a.id;
                 if (same && !folders.empty()) {
                     folders_ = std::move(folders);
                     for (const Folder& f : folders_) if (f.is == folder_.is && f.is != Folder::Is::Other && folder_.name != f.name) { folder_ = f; sync(); }
@@ -652,15 +654,15 @@ private:
         if (next.empty()) return;
         if (next.size() > kPage) next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(kPage));
         more_busy_ = true;
-        busy(+1);
-        session().run([this, view = view_, name = folder_.name, next](Imap* imap, const std::string& why) {
+        const uint64_t of = begin();
+        session().run([this, of, view = view_, name = folder_.name, next](Imap* imap, const std::string& why) {
             std::string error = why;
             std::vector<Summary> got;
             uint32_t validity = 0;
             if (imap && (!imap->select(name, validity) || !imap->summaries(next, got))) error = imap->error();
             XApplication::post([=, this] {
-                busy(-1);
-                more_busy_ = false;
+                end(of);
+                if (of == sessions_of_) more_busy_ = false;
                 if (view != view_) return;
                 error_ = error;
                 std::vector<Mail> older;
@@ -743,9 +745,22 @@ private:
         }
     }
 
-    void busy(int by) {
-        busy_ += by;
+    // Something's asked of the server; and that's over. (With an account changed or removed,
+    // what waited for its old connection is dropped unasked, and counts no more.)
+    uint64_t begin() {
+        ++busy_;
         showStatus();
+        return sessions_of_;
+    }
+    void end(uint64_t of) {
+        if (of == sessions_of_) --busy_;
+        showStatus();
+    }
+    void sessionsChanged() {
+        ++sessions_of_;
+        busy_ = 0;
+        more_busy_ = false;
+        undone_ = 0;
     }
 
     // ── The list ────────────────────────────────────────────────────────────
@@ -864,7 +879,7 @@ private:
                     if (view != view_ || uid != open_uid_) return;
                     message_ = read;
                     load_error_ = error;
-                    showRight();
+                    if (!draft_) showRight();                // (not under the hands of who's writing by now)
                 });
             });
         }
@@ -897,14 +912,14 @@ private:
 
     // Something done to the folder that's open; a failure is said, and the list read again.
     void act(std::function<bool(Imap&)> what, std::function<void()> then = {}) {
-        busy(+1);
+        const uint64_t of = begin();
         ++undone_;
-        session().runFirst([this, what = std::move(what), then = std::move(then), name = folder_.name](Imap* imap, const std::string& why) {
+        session().runFirst([this, of, what = std::move(what), then = std::move(then), name = folder_.name](Imap* imap, const std::string& why) {
             std::string error = why;
             uint32_t validity = 0;
             if (imap && (!imap->select(name, validity) || !what(*imap))) error = imap->error();
-            XApplication::post([this, error, then] {
-                busy(-1);
+            XApplication::post([this, of, error, then] {
+                end(of);
                 done(error.empty());
                 if (error.empty()) { if (then) then(); return; }
                 read_.clear();
@@ -1272,6 +1287,18 @@ private:
         showFiles();
     }
 
+    void pickToAttach(const std::string& dir) {
+        auto* bus = XApplication::getBus();
+        if (!bus) return;
+        // The sandbox opens no paths: the user picks, and it's read at once.
+        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Attach File"), dir, [this](XFileDialog::Picked p) {
+            if (p.cancelled) return;
+            std::string data;
+            if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show(p.error.empty() ? fbx::xkit::tr("That file couldn't be attached: it may be over 25 MB") : fbx::xkit::trf("That file couldn't be attached: {0}", {p.error}), 5000); return; }
+            attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
+        });
+    }
+
     void showFiles() {
         files_col_->clearChildren();
         for (size_t i = 0; i < draft_->files.size(); ++i) {
@@ -1320,17 +1347,7 @@ private:
         auto cc = field("Cc", &Draft::cc, true);
         auto subject = field("Subject", &Draft::subject, false);
 
-        form->addChild(row({button(fbx::xkit::tr("Attach…"), kGrey, [this] {
-            auto* bus = XApplication::getBus();
-            if (!bus) return;
-            // The sandbox opens no paths: the user picks, and it's read at once.
-            XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Attach File"), "", [this](XFileDialog::Picked p) {
-                if (p.cancelled) return;
-                std::string data;
-                if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show(p.error.empty() ? fbx::xkit::tr("That file couldn't be attached: it may be over 25 MB") : fbx::xkit::trf("That file couldn't be attached: {0}", {p.error}), 5000); return; }
-                attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
-            });
-        })}));
+        form->addChild(row({button(fbx::xkit::tr("Attach…"), kGrey, [this] { pickToAttach(""); })}));
         files_col_ = column({}, 4.0f);
         form->addChild(files_col_);
         showFiles();
@@ -1526,6 +1543,7 @@ private:
     std::set<uint32_t> read_, gone_;       // done here, and maybe not yet there
     std::vector<Draft> drafts_;
     int busy_ = 0, undone_ = 0;            // what's asked of the servers; of that, what must not be lost
+    uint64_t sessions_of_ = 0;             // one more with each change of the accounts
     bool closing_ = false;                 // the window goes once nothing is undone
     std::string error_, load_error_, link_shown_;
     std::map<std::string, uint32_t> looked_;                  // account → the newest there was
