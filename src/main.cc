@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <strings.h>
 #include <curl/curl.h>
 #include <fstream>
 #include <functional>
@@ -269,7 +270,7 @@ public:
                 if (fd && readAllFd(fd.get(), data, kMostFiles)) attach(path.substr(path.find_last_of('/') + 1), std::move(data));
                 return;
             }
-            if (!path.ends_with(".eml")) return;
+            if (path.size() < 4 || ::strcasecmp(path.c_str() + path.size() - 4, ".eml") != 0) return;
             if (fd) {
                 if (readAllFd(fd.get(), data)) showFile(std::move(data));
                 return;

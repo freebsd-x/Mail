@@ -7,5 +7,5 @@
   "permissions": [
     "com.freebsdx.permission.UI"
   ],
-  "mime_types": []
+  "mime_types": ["message/rfc822"]
 }
