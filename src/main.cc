@@ -1291,11 +1291,13 @@ private:
         auto* bus = XApplication::getBus();
         if (!bus) return;
         // The sandbox opens no paths: the user picks, and it's read at once.
-        XFileDialog::pickToOpen(*bus, fbx::xkit::tr("Attach File"), dir, [this](XFileDialog::Picked p) {
-            if (p.cancelled) return;
-            std::string data;
-            if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show(p.error.empty() ? fbx::xkit::tr("That file couldn't be attached: it may be over 25 MB") : fbx::xkit::trf("That file couldn't be attached: {0}", {p.error}), 5000); return; }
-            attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
+        XFileDialog::pickSeveral(*bus, fbx::xkit::tr("Attach Files"), dir, "", [this](std::vector<XFileDialog::Picked> picked) {
+            for (XFileDialog::Picked& p : picked) {
+                if (p.cancelled || !draft_) return;
+                std::string data;
+                if (!p.fd || !readAllFd(p.fd.get(), data, kMostFiles)) { Toast::show(p.error.empty() ? fbx::xkit::tr("That file couldn't be attached: it may be over 25 MB") : fbx::xkit::trf("That file couldn't be attached: {0}", {p.error}), 5000); return; }
+                attach(p.path.substr(p.path.find_last_of('/') + 1), std::move(data));
+            }
         });
     }
 
