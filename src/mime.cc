@@ -494,7 +494,8 @@ void findLinks(const std::string& text, std::vector<Link>& links) {
             dot |= rest[n] == '.';
             ++n;
         }
-        while (n > lead && (std::strchr(".,;:!?'*", rest[n - 1]) || (rest[n - 1] == ')' && rest.substr(0, n).find('(') == std::string_view::npos) || rest[n - 1] == ']')) --n;
+        const size_t opens = rest.substr(0, n).find('(');       // (once: looked for again at every ")", a long row of them stopped the app)
+        while (n > lead && (std::strchr(".,;:!?'*", rest[n - 1]) || (rest[n - 1] == ')' && opens >= n) || rest[n - 1] == ']')) --n;
         if (n > lead) links.push_back({at, at + n, std::string(rest.substr(0, n))});
         at += n;
     }
@@ -736,13 +737,20 @@ std::string textOfHtml(std::string_view html, std::vector<Link>& links) {
     }
     endLink();
     while (!t.out.empty() && (t.out.back() == '\n' || t.out.back() == ' ')) t.out.pop_back();
-    // Addresses just written out are links as well.
+    std::erase_if(links, [&](Link& l) { l.end = std::min(l.end, t.out.size()); return l.begin >= l.end; });
+    const auto first = [](const Link& a, const Link& b) { return a.begin < b.begin; };
+    std::sort(links.begin(), links.end(), first);
+    // Addresses just written out are links as well, where there's none yet. (Both in order,
+    // so each is looked at once: every one with every other took seconds in a long list.)
     std::vector<Link> bare;
     findLinks(t.out, bare);
-    for (Link& b : bare)
-        if (std::none_of(links.begin(), links.end(), [&](const Link& l) { return l.begin < b.end && b.begin < l.end; })) links.push_back(std::move(b));
-    std::erase_if(links, [&](Link& l) { l.end = std::min(l.end, t.out.size()); return l.begin >= l.end; });
-    std::sort(links.begin(), links.end(), [](const Link& a, const Link& b) { return a.begin < b.begin; });
+    const size_t marked = links.size();
+    size_t at = 0, taken = 0;                                // the links before `at` end by `taken`
+    for (Link& b : bare) {
+        for (; at < marked && links[at].begin < b.end; ++at) taken = std::max(taken, links[at].end);
+        if (taken <= b.begin) links.push_back(std::move(b));
+    }
+    std::sort(links.begin(), links.end(), first);
     return t.out;
 }
 

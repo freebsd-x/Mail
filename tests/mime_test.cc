@@ -1,5 +1,6 @@
 #include "../src/mime.h"
 #include <gtest/gtest.h>
+#include <chrono>
 using namespace mail;
 
 static std::string html(const char* h) { std::vector<Link> l; return textOfHtml(h, l); }
@@ -165,4 +166,28 @@ TEST(Mime, MadeToHurt) {
         (void)dateOf(junk);
         (void)fromModifiedUtf7(junk);
     }
+}
+
+// One written to stop the app: very many addresses, or one with a long row of brackets.
+TEST(Mime, ManyLinksTakeNoTime) {
+    std::string many;
+    for (int i = 0; i < 80000; ++i) many += "https://a.b/ ";
+    std::vector<Link> links;
+    const auto from = std::chrono::steady_clock::now();
+    textOfHtml(many, links);
+    EXPECT_EQ(links.size(), 80000u);
+    const Message m = read("Subject: x\r\n\r\nhttps://a.b/" + std::string(900000, ')'));
+    ASSERT_EQ(m.links.size(), 1u);
+    EXPECT_EQ(m.links[0].url, "https://a.b/");
+    EXPECT_LT(std::chrono::steady_clock::now() - from, std::chrono::seconds(4));
+}
+
+// One inside a marked link isn't a second one; those around it are.
+TEST(Mime, AnAddressInALinkIsOne) {
+    std::vector<Link> links;
+    textOfHtml("https://a.b/1 <a href=\"https://c.d/\">see https://e.f/2 now</a> https://g.h/3", links);
+    ASSERT_EQ(links.size(), 3u);
+    EXPECT_EQ(links[0].url, "https://a.b/1");
+    EXPECT_EQ(links[1].url, "https://c.d/");
+    EXPECT_EQ(links[2].url, "https://g.h/3");
 }
