@@ -933,4 +933,15 @@ std::string toModifiedUtf7(const std::string& s) {
     return out;
 }
 
+static bool begins(const std::string& subject, std::initializer_list<std::string_view> words) {
+    for (const std::string_view w : words) {
+        if (subject.size() < w.size() || !std::equal(w.begin(), w.end(), subject.begin(), [](char a, char b) { return a == (b >= 'A' && b <= 'Z' ? b + 32 : b); })) continue;
+        const size_t at = subject.find_first_not_of(' ', w.size());
+        if (at != std::string::npos && subject[at] == ':') return true;
+    }
+    return false;
+}
+std::string replySubject(const std::string& subject) { return begins(subject, {"re", "회신", "답장"}) ? subject : "Re: " + subject; }
+std::string forwardSubject(const std::string& subject) { return begins(subject, {"fwd", "fw", "전달"}) ? subject : "Fwd: " + subject; }
+
 }  // namespace mail

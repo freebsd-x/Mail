@@ -453,6 +453,11 @@ private:
             accounts_ = std::move(all);
             const size_t i = is_new ? accounts_.size() - 1 : static_cast<size_t>(which);
             if (is_new) sessions_.emplace_back();
+            // (Another mailbox: what's kept of the one before isn't in it.)
+            if (!is_new && (a.imap_host != old.imap_host || a.username != old.username)) {
+                store::forgetKept(old);
+                looked_.erase(old.id);
+            }
             sessions_[i] = std::make_unique<Session>(a);
             sessionsChanged();
             useAccount(static_cast<int>(i));
@@ -471,6 +476,7 @@ private:
             buttons->addChild(button(fbx::xkit::tr("Remove"), kRed, [=, this] {
                 Dialog::confirm("Remove this account?", fbx::xkit::trf("{0} and its drafts are taken off this computer. Its mail stays on the server.", {old.email}), "Remove", [=, this] {
                     for (const Draft& d : store::drafts(old)) store::remove(old, d.id);
+                    store::forgetKept(old);
                     accounts_.erase(accounts_.begin() + which);
                     sessions_.erase(sessions_.begin() + which);
                     sessionsChanged();
@@ -705,20 +711,29 @@ private:
         for (size_t i = 0; i < accounts_.size(); ++i) {
             const bool shown = static_cast<int>(i) == account_ && folder_.is == Folder::Is::Inbox;
             const auto before = looked_.find(accounts_[i].id);
-            const uint32_t last = before == looked_.end() ? 0 : before->second;
-            const bool first = before == looked_.end();
-            sessions_[i]->run([this, id = accounts_[i].id, last, first, shown](Imap* imap, const std::string&) {
-                uint32_t validity = 0, top = last;
+            const uint32_t last = before == looked_.end() ? 0 : before->second.top, valid = before == looked_.end() ? 0 : before->second.validity;
+            const bool never = before == looked_.end();
+            sessions_[i]->run([this, id = accounts_[i].id, last, valid, never, shown](Imap* imap, const std::string&) {
+                uint32_t validity = 0;
                 std::vector<uint32_t> uids;
                 std::vector<Summary> got;
                 if (!imap || !imap->select("INBOX", validity) || !imap->search("", uids)) return;
+                // (Its numbers start again: as if it were looked at for the first time, or nothing
+                // would be new until there are as many as there were.)
+                const bool first = never || validity != valid;
+                uint32_t top = first ? 0 : last;
                 if (!uids.empty()) top = std::max(top, uids.back());
                 std::erase_if(uids, [last](uint32_t u) { return u <= last; });
                 if (!first && !uids.empty() && uids.size() <= 200 && !imap->summaries(uids, got)) return;
                 std::vector<Mail> fresh;
                 for (const Summary& s : got) if (!s.seen) fresh.push_back(mailOf(s));
-                XApplication::post([this, id, top, first, shown, fresh] {
-                    looked_[id] = top;
+                XApplication::post([this, id, top, validity, first, shown, fresh]() mutable {
+                    // (With a slow server the look before this one may have told of them by now.)
+                    if (const auto now = looked_.find(id); now != looked_.end() && now->second.validity == validity) {
+                        std::erase_if(fresh, [&](const Mail& m) { return m.uid <= now->second.top; });
+                        top = std::max(top, now->second.top);
+                    }
+                    looked_[id] = {validity, top};
                     if (first || fresh.empty()) return;
                     notify(id, fresh);
                     if (shown && any() && account().id == id && query_.empty()) sync();
@@ -1202,7 +1217,7 @@ private:
                 for (const Address& a : addresses(list)) if (had.insert(lowered(a.email)).second) cc.push_back(a);
             d.cc = text(cc);
         }
-        d.subject = lowered(reading_.subject.substr(0, 3)) == "re:" ? reading_.subject : "Re: " + reading_.subject;
+        d.subject = replySubject(reading_.subject);
         d.body = "\n\n" + (reading_.date ? fbx::xkit::trf("On {0}, {1} wrote:", {longDate(reading_.date), senderOf(reading_)}) : fbx::xkit::trf("{0} wrote:", {senderOf(reading_)})) + "\n";
         for (size_t at = 0; at <= message_->text.size();) {
             size_t nl = std::min(message_->text.find('\n', at), message_->text.size());
@@ -1215,7 +1230,7 @@ private:
     void forward() {
         if (!message_) return;
         Draft d = fresh();
-        d.subject = lowered(reading_.subject.substr(0, 4)) == "fwd:" ? reading_.subject : "Fwd: " + reading_.subject;
+        d.subject = forwardSubject(reading_.subject);
         d.body = "\n\n--- " + fbx::xkit::tr("Forwarded message") + " ---\n" + fbx::xkit::trf("From: {0}", {reading_.from}) + (reading_.date ? "\n" + fbx::xkit::trf("Date: {0}", {longDate(reading_.date)}) : "") + "\n" + fbx::xkit::trf("Subject: {0}", {reading_.subject}) + "\n" + fbx::xkit::trf("To: {0}", {reading_.to}) +
                  (reading_.cc.empty() ? "" : "\n" + fbx::xkit::trf("Cc: {0}", {reading_.cc})) + "\n\n" + message_->text + "\n";
         d.files = message_->files;
@@ -1550,7 +1565,8 @@ private:
     uint64_t sessions_of_ = 0;             // one more with each change of the accounts
     bool closing_ = false;                 // the window goes once nothing is undone
     std::string error_, load_error_, link_shown_;
-    std::map<std::string, uint32_t> looked_;                  // account → the newest there was
+    struct Looked { uint32_t validity = 0, top = 0; };
+    std::map<std::string, Looked> looked_;                    // account → the newest there was
     Clock::time_point look_at_ = Clock::time_point::max(), save_at_{};
 
     uint32_t open_uid_ = 0;

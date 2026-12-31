@@ -63,6 +63,9 @@ void keepMessage(const Account& a, const std::string& folder, uint32_t uid, cons
 // All that was read in the folder: its numbers start again, and are other messages' now.
 void forgetAll(const Account& a, const std::string& folder);
 void forget(const Account& a, const std::string& folder, uint32_t uid);
+// All that was read of an account's mail, in every folder: it's taken off this computer, or its
+// address is another mailbox's now.
+void forgetKept(const Account& a);
 
 std::vector<Draft> drafts(const Account& a);         // newest first, without their files' contents
 bool loadFiles(const Account& a, Draft& d);

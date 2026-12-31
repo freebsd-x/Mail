@@ -1,5 +1,6 @@
 #include "store.h"
 #include "shared/app_data.h"
+#include "shared/aside.h"
 #include "shared/personal_data.h"
 #include "xkit/media_file.h"
 #include "xserver/unique_fd.h"
@@ -67,6 +68,15 @@ void folders(const std::string& rel) {
     }
 }
 
+// "x/kept", with a folder in it for each of the server's, and the messages in those.
+void sweep(const std::string& kept) {
+    for (const std::string& folder : list(kept)) {
+        for (const std::string& name : list(kept + "/" + folder)) (void)::unlinkat(g_root, (kept + "/" + folder + "/" + name).c_str(), 0);
+        (void)::unlinkat(g_root, (kept + "/" + folder).c_str(), AT_REMOVEDIR);
+    }
+    (void)::unlinkat(g_root, kept.c_str(), AT_REMOVEDIR);
+}
+
 // A folder of the server's as one of ours: whatever it's called, and never another's.
 std::string place(const Account& a, const std::string& folder) {
     uint64_t h = 1469598103934665603u;
@@ -102,6 +112,17 @@ void open() {
                     CAP_MKDIRAT, CAP_RENAMEAT_SOURCE, CAP_RENAMEAT_TARGET, CAP_UNLINKAT);
     (void)cap_rights_limit(g_root, &rights);
     for (const std::string& n : list("opened")) (void)::unlinkat(g_root, ("opened/" + n).c_str(), 0);
+    // The mail of accounts that were removed (it was left here once), and what forgetKept didn't
+    // get to the end of. With no list of the accounts to go by, nothing.
+    if (const std::vector<Account> all = accounts(); !all.empty())
+        for (const std::string& id : list(".")) {
+            if (id == "opened" || id == "accounts") continue;
+            sweep(id + "/gone");
+            if (std::any_of(all.begin(), all.end(), [&id](const Account& a) { return a.id == id; })) continue;
+            sweep(id + "/kept");
+            (void)::unlinkat(g_root, (id + "/drafts").c_str(), AT_REMOVEDIR);      // (only if there are none)
+            (void)::unlinkat(g_root, id.c_str(), AT_REMOVEDIR);
+        }
 }
 
 // One to a line: id, name, address, IMAP host, port, "1" for TLS, SMTP host, port, TLS,
@@ -178,6 +199,14 @@ void forget(const Account& a, const std::string& folder, uint32_t uid) { (void):
 void forgetAll(const Account& a, const std::string& folder) {
     for (const std::string& name : list(place(a, folder)))
         if (name.ends_with(".eml")) (void)::unlinkat(g_root, (place(a, folder) + "/" + name).c_str(), 0);
+}
+
+void forgetKept(const Account& a) {
+    if (a.id.empty()) return;
+    // Out of the way at once; thousands of files take longer to delete.
+    const std::string kept = a.id + "/kept", gone = a.id + "/gone";
+    if (::renameat(g_root, kept.c_str(), g_root, gone.c_str()) != 0) sweep(kept);
+    fbx::aside([gone] { sweep(gone); });
 }
 
 // ── Drafts: "<id>.draft", and "<id>.<n>.file" for each file ──────────────────

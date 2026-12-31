@@ -12,6 +12,11 @@
 
 namespace mail {
 
+// The subject of an answer to a message of this one, or of it sent on: "Re: " or "Fwd: " before
+// it, unless it has that already as some program or other writes it ("RE :", "FW:", "회신:").
+std::string replySubject(const std::string& subject);
+std::string forwardSubject(const std::string& subject);
+
 // The encodings old mail comes in. Their tables are files, which the sandbox can't
 // open: load them before it begins.
 void loadEncodings();

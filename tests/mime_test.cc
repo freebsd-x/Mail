@@ -191,3 +191,13 @@ TEST(Mime, AnAddressInALinkIsOne) {
     EXPECT_EQ(links[1].url, "https://c.d/");
     EXPECT_EQ(links[2].url, "https://g.h/3");
 }
+
+TEST(Mime, SubjectsOfAnswers) {
+    EXPECT_EQ(replySubject("Lunch"), "Re: Lunch");
+    for (const char* s : {"Re: Lunch", "RE: Lunch", "re : Lunch", "회신: 점심"}) EXPECT_EQ(replySubject(s), s);
+    EXPECT_EQ(replySubject("Fwd: Lunch"), "Re: Fwd: Lunch");
+    EXPECT_EQ(replySubject("Report: 3"), "Re: Report: 3");
+    for (const char* s : {"Fwd: Lunch", "FW: Lunch", "Fw : Lunch", "전달: 점심"}) EXPECT_EQ(forwardSubject(s), s);
+    EXPECT_EQ(forwardSubject("Re: Lunch"), "Fwd: Re: Lunch");
+    EXPECT_EQ(forwardSubject(""), "Fwd: ");
+}
