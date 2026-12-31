@@ -230,6 +230,8 @@ public:
         root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         root->setBackgroundColor(ThemeRole::Background);
         XApplication::setOnFrame([this] { frame(); });
+        // Ended from outside (switching off, made to quit): what was typed since the draft was last saved goes into it.
+        XApplication::setOnEnding([this] { (void)saveDraft(); });
         XApplication::setOnCloseRequest([this] {
             if (keepDraft(false)) {
                 // Sent or deleted a moment ago: it's over once the server has heard. (Closed
