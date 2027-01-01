@@ -1142,7 +1142,8 @@ private:
             std::memcpy(&h, m.payload_, sizeof(h));
             h.handler_.app_id_[sizeof(h.handler_.app_id_) - 1] = '\0';
             h.handler_.app_name_[sizeof(h.handler_.app_name_) - 1] = '\0';
-            if (!h.count_) { Toast::show("No app can open this kind of file. Save it instead."); return; }
+            // (Nor the Terminal: what came by mail isn't run.)
+            if (!h.count_ || std::strcmp(h.handler_.app_id_, "com.freebsdx.terminal") == 0) { Toast::show("No app can open this kind of file. Save it instead."); return; }
             Toast::show(fbx::xkit::trf("Opening with {0}…", {fbx::xkit::tr(h.handler_.app_name_)}));
             launch(h.handler_.app_id_, path);
         });
